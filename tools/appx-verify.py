@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import zlib
+from urllib.parse import quote
 
 
 def der(b, i):
@@ -80,11 +81,15 @@ def main():
     for f in files:
         name, size, lfh, inner = (f[0], f[1], f[2], f[3]) if f[0] else (f[4], f[5], f[6], "")
         zipname = name.replace("\\", "/").replace("&amp;", "&")
-        listed.add(zipname)
+        # MakeAppx can escape the ZIP part name while leaving the block-map
+        # name literal, for example libstdc%2B%2B.so and libstdc++.so.
         e = by.get(zipname)
+        if e is None:
+            e = by.get(quote(zipname, safe="/"))
         if not e:
             check(f"block map's {name} in the package", False)
             continue
+        listed.add(e["name"])
         data = content(e)
         hashes = re.findall(r'<Block Hash="([^"]*)"', inner)
         want = [base64.b64encode(hashlib.sha256(data[i:i + 65536]).digest()).decode() for i in range(0, len(data), 65536)]

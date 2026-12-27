@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds, packs and signs the Megler app package.
 #
-#   tools/build-appx.sh [arm|x64|arm64|x86] [--rt] [--xbox] [--auto MODES] [--libcore] [--java] [--bitgapps ZIP] [--gms APK] [--play-store APK] [--microg APK] [--clean] [--no-pack]
+#   tools/build-appx.sh [arm|x64|arm64|x86] [--rt|--14393|--xbox] [--auto MODES] [--libcore] [--java] [--bitgapps ZIP] [--gms APK] [--play-store APK] [--microg APK] [--clean] [--no-pack]
 #
 #   arm        (default) the shipping package for Windows 10 Mobile, ARM32
 #   --rt       with arm: the same package for desktop Windows 10 on 32-bit ARM
@@ -11,6 +11,9 @@
 #              with one TargetDeviceFamily, Windows.Desktop from 10.0.15035.0,
 #              in place of the phone's two from 15063; named
 #              Megler_<version>_RT_ARM.appx (docs/RELEASES.md)
+#   --14393    with arm: an experimental Windows 10 Mobile package with both
+#              manifest device families starting at 10.0.14393.0; named
+#              Megler_<version>_ARM_14393.appx
 #   x64, arm64, x86
 #              the package for desktop Windows 10 and 11 on that processor
 #              (docs/DESKTOP.md), which runs Android code of that processor:
@@ -118,10 +121,10 @@
 #   --no-pack  stop after staging (no makeappx, no signing)
 #
 # The output: app/Megler/AppPackages/Megler_<version>_<ARCH>.appx (_RT_ARM
-# with --rt), the certificate to trust (Megler.cer) beside it, the staged
-# folder under build/appx-<arch>/stage (build/appx-arm for --rt too: the
-# same objects), and the linker map kept as build/maps/Megler_<version>_<ARCH>.map
-# (one for each package of a version, named as the package is).
+# with --rt, _ARM_14393 with --14393), the certificate to trust (Megler.cer)
+# beside it, the staged folder under build/appx-<arch>/stage (build/appx-arm
+# for the 32-bit ARM variants: the same objects), and one linker map per
+# package, kept as build/maps/Megler_<version>_<ARCH>.map.
 #
 # Why a script and not MSBuild (podium-w10m's and gecko-w10m's tools/build-appx.sh
 # learned it first): MSBuild's appx signing fails here with APPX0107, so the
@@ -188,6 +191,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP="$ROOT/app/Megler"
 ARCH=arm
 RT=0
+MOBILE_14393=0
 CLEAN=0
 PACK=1
 XBOX=0
@@ -212,6 +216,7 @@ while [ $# -gt 0 ]; do
     arm|x64|arm64|x86) ARCH="$arg" ;;
     --xbox) XBOX=1 ;;
     --rt) RT=1 ;;
+    --14393) MOBILE_14393=1 ;;
     --auto|--auto=*)
       if [ "$arg" = --auto ]; then
         [ $# -gt 0 ] || { echo "--auto needs probe, selftest or probe,selftest" >&2; exit 2; }
@@ -251,6 +256,10 @@ while [ $# -gt 0 ]; do
     *) echo "unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
+if [ "$MOBILE_14393" = 1 ] && { [ "$ARCH" != arm ] || [ "$RT" = 1 ] || [ "$XBOX" = 1 ]; }; then
+  echo "--14393 requires arm without --rt or --xbox" >&2
+  exit 2
+fi
 # (An Xbox is an x64 machine: its Megler is x64's, with all else that x64's takes.)
 if [ "$XBOX" = 1 ] && [ "$ARCH" != x64 ]; then echo "--xbox goes with x64" >&2; exit 2; fi
 # Microsoft Edge's identity on an Xbox (docs/XBOX.md, "Mouse support"): asked for, never by default.
@@ -785,15 +794,28 @@ if [ "$RT" = 1 ]; then
   python -c "import sys, xml.dom.minidom; xml.dom.minidom.parse(sys.argv[1])" "$(w "$STAGE/AppxManifest.xml")" ||
     { echo "--rt: the manifest made is not well-formed XML" >&2; exit 1; }
 fi
+if [ "$MOBILE_14393" = 1 ]; then
+  sed -i -E \
+    -e '/<TargetDeviceFamily Name="Windows\.(Mobile|Universal)"/ s/MinVersion="[0-9.]*"/MinVersion="10.0.14393.0"/' \
+    -e 's|<!-- Windows 10 Mobile 1703 (Creators Update) and later. -->|<!-- Windows 10 Mobile from build 14393. -->|' \
+    "$STAGE/AppxManifest.xml"
+  for family in Windows.Mobile Windows.Universal; do
+    if ! grep -Fq "<TargetDeviceFamily Name=\"$family\" MinVersion=\"10.0.14393.0\"" "$STAGE/AppxManifest.xml"; then
+      echo "--14393: could not set the minimum version for $family in the manifest" >&2
+      exit 1
+    fi
+  done
+fi
 echo "=== stage: version $VERSION ($PKGARCH$([ "$RT" = 1 ] && echo ", Windows.Desktop from 10.0.15035.0")) ==="
-# The package's name for its processor and Windows (docs/RELEASES.md): _ARM, _ARM64, _x64, _x86, _RT_ARM, _Xbox_x64.
+# The package's name for its processor and Windows (docs/RELEASES.md).
 case "$ARCH" in arm) ARCHNAME=ARM ;; arm64) ARCHNAME=ARM64 ;; *) ARCHNAME="$ARCH" ;; esac
 # (A package for another Windows than the phone's or the PC's carries its Windows in its name: docs/RELEASES.md.)
 [ "$XBOX" = 1 ] && ARCHNAME="Xbox_$ARCHNAME"
 # (Edge's identity: a name of its own, so that no Megler takes it for the release's Xbox package, nor the other way round.)
 [ "$EDGE" = 1 ] && ARCHNAME="Xbox-Edge_$ARCH"
-# (_ARM is Windows 10 Mobile's alone: another Windows on 32-bit ARM says its own name, docs/RELEASES.md.)
+# The optional 32-bit ARM variants have distinct names.
 [ "$RT" = 1 ] && ARCHNAME=RT_ARM
+[ "$MOBILE_14393" = 1 ] && ARCHNAME=ARM_14393
 # The map of this very build, to put names to addresses in a log, and what it was built as: one for each package of a
 # version, named as the package is (Megler_<version>_<ARCH>.map), for the compatibility reports' worker checks a
 # crash's offsets against the map of the package that sent the report (megler-reports/inbox's tools/make-map-index.py;

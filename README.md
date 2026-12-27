@@ -247,11 +247,17 @@ bash tools/build-tests.sh win      # the Win32 host layer and the shell's parts 
 bash tools/build-framework.sh      # the Java framework
 bash tools/dvm-android-root.sh     # the Android root: libcore, the framework, fonts, the WebView
 bash tools/build-appx.sh arm --java          # → app/Megler/AppPackages/Megler_<ver>_ARM.appx (the phones)
+bash tools/build-appx.sh arm --14393 --java  # → Megler_<ver>_ARM_14393.appx (experimental)
 bash tools/build-appx.sh arm --rt --java     # → Megler_<ver>_RT_ARM.appx (Windows RT)
 bash tools/build-desktop.sh x64 app && bash tools/build-appx.sh x64 --java   # a PC; also arm64, x86
 bash tools/build-appx.sh x64 --xbox --java   # → Megler_<ver>_Xbox_x64.appx
 MEGLER_INTEGRITY_TOOLS=1 bash tools/build-appx.sh arm --java   # one's own, with the integrity tools (docs/DROIDGUARD-PROGRESS.md)
 ```
+
+The experimental `--14393` variant sets both manifest device families to a minimum of Windows 10
+Mobile build `10.0.14393.0`. A repackaged 0.1.0.980 build ran on `10.0.14393.2551`; the current fork
+build has yet to be verified on a Lumia 930. Build and sideload this variant manually with the
+certificate emitted by the build.
 
 [docs/DESKTOP.md](docs/DESKTOP.md) says what the desktop builds need besides (the core as an ELF of Android's ABI, the
 Android root of that processor: `tools/dvm-android-root.sh --abi`), and [docs/RELEASES.md](docs/RELEASES.md) how a
