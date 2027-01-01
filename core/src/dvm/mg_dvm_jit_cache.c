@@ -161,86 +161,6 @@ static u64 fnv64(u64 h, const void *data, size_t n)
 }
 static u64 fnv64_u32(u64 h, u32 v) { return fnv64(h, &v, sizeof(v)); }
 
-#if defined(_WIN32)
-/* The image the core is (Megler.exe on a phone): its header's time stamp, size and checksum, the same in every copy of one build. */
-extern const u8 __ImageBase[];
-static u64 image_identity(u64 h)
-{
-    const u8 *dos = __ImageBase, *pe;
-    u32 at = mg_dvm_rd32(dos + 0x3C);
-    if (dos[0] != 'M' || dos[1] != 'Z' || at > 4096) return 0;
-    pe = dos + at;
-    if (pe[0] != 'P' || pe[1] != 'E' || pe[2] || pe[3]) return 0;
-    h = fnv64(h, pe + 4, 20);                          /* the file header: machine, sections, time stamp... */
-    h = fnv64(h, pe + 24 + 56, 4);                     /* SizeOfImage */
-    h = fnv64(h, pe + 24 + 64, 4);                     /* CheckSum */
-    return h;
-}
-#elif defined(__APPLE__)
-/* The Mach-O image the core is (Megler on iOS): its LC_UUID, which each build's link makes anew (mg_host_module_stamp). */
-static u64 image_identity(u64 h)
-{
-    u32 stamp = 0;
-    return mg_host_module_stamp((mg_addr)image_identity, &stamp) ? fnv64_u32(h, stamp) : 0;
-}
-#elif defined(__GNUC__)
-/*
- * The ELF the core is (the tests' program, the desktop's megler-core.so): its GNU build ID, which the linker makes of its
- * contents. Through the header the linker places at __ehdr_start; none, and the time this file was compiled stands in.
- */
-extern const char __ehdr_start[] __attribute__((weak, visibility("hidden")));
-static u64 image_identity(u64 h)
-{
-    const u8 *e = (const u8 *)__ehdr_start, *ph;
-    u32 i, phnum, phentsize;
-    size_t phoff;
-    if (!e || e[0] != 0x7F || e[1] != 'E' || e[2] != 'L' || e[3] != 'F') return 0;
-    if (e[4] == 2) {
-        phoff = (size_t)((u64)mg_dvm_rd32(e + 32) | (u64)mg_dvm_rd32(e + 36) << 32);
-        phentsize = mg_dvm_rd16(e + 54);
-        phnum = mg_dvm_rd16(e + 56);
-    } else {
-        phoff = mg_dvm_rd32(e + 28);
-        phentsize = mg_dvm_rd16(e + 42);
-        phnum = mg_dvm_rd16(e + 44);
-    }
-    for (i = 0; i < phnum; i++) {
-        const u8 *n, *end;
-        size_t off, filesz;
-        u64 vaddr;
-        ph = e + phoff + (size_t)i * phentsize;
-        if (mg_dvm_rd32(ph) != 4) continue;                                     /* PT_NOTE */
-        if (e[4] == 2) {
-            vaddr = (u64)mg_dvm_rd32(ph + 16) | (u64)mg_dvm_rd32(ph + 20) << 32;
-            filesz = (size_t)((u64)mg_dvm_rd32(ph + 32) | (u64)mg_dvm_rd32(ph + 36) << 32);
-            off = (size_t)((u64)mg_dvm_rd32(ph + 8) | (u64)mg_dvm_rd32(ph + 12) << 32);
-        } else {
-            vaddr = mg_dvm_rd32(ph + 8);
-            filesz = mg_dvm_rd32(ph + 16);
-            off = mg_dvm_rd32(ph + 4);
-        }
-        /* (Where the note is in memory: as far from the header as in the file, for the segment that holds both.) */
-        (void)vaddr;
-        n = e + off;
-        end = n + filesz;
-        while (n + 12 <= end) {
-            u32 namesz = mg_dvm_rd32(n), descsz = mg_dvm_rd32(n + 4), type = mg_dvm_rd32(n + 8);
-            const u8 *name = n + 12, *desc = name + ((namesz + 3) & ~3u);
-            if (desc + descsz > end) break;
-            if (type == 3 && namesz == 4 && !memcmp(name, "GNU", 4)) return fnv64(h, desc, descsz);
-            n = desc + ((descsz + 3) & ~3u);
-        }
-    }
-    return 0;
-}
-#else
-static u64 image_identity(u64 h)
-{
-    (void)h;
-    return 0;
-}
-#endif
-
 static u64 g_test_build;
 static bool g_test_copy;
 
@@ -265,7 +185,7 @@ static u64 build_key(void)
     h = fnv64_u32(h, (u32)offsetof(mg_dvm_class, vtab));
     h = fnv64_u32(h, (u32)offsetof(mg_dvm_jit_code, fast));
     h = fnv64_u32(h, (u32)offsetof(mg_jobj, u.str.u16));
-    image = image_identity(h);
+    image = mg_core_image_identity(h);
     return image ? image : fnv64(h, when, sizeof(when));
 }
 
@@ -279,8 +199,8 @@ struct mg_dvm_jit_cached_dex {
 struct cache {
     char *path;
     u8 origin;                         /* MG_DVM_JIT_FROM_* */
-    const u8 *base;                    /* the file: an executable view of it, or a copy */
-    size_t size;
+    const u8 *base;                    /* the file: a view of it (`view`: one to run code from), or a copy */
+    size_t size, mapped;               /* mapped: what mg_section_unmap takes for `base`, 0 where that is a block of the heap's */
     bool view;
     const file_header *h;
     file_header hc;                    /* the header as it was checked, a copy of its own (view_code_wrong) */
@@ -369,6 +289,14 @@ static void drop_file(const char *path)
     free(aside);
 }
 
+/* A cache file's bytes given back: a view of `mapped` bytes, or a block of the heap's (0). */
+static void bytes_free(const u8 *base, size_t mapped)
+{
+    if (!base) return;
+    if (mapped) mg_section_unmap((void *)base, mapped);
+    else free((void *)base);
+}
+
 /* A file read and checked, or NULL with why not in *why (NULL: there is none). Its methods' own sums are checked as each is taken. */
 static cache *read_file(const char *path, u8 origin, const char **why)
 {
@@ -378,7 +306,7 @@ static cache *read_file(const char *path, u8 origin, const char **why)
     mg_file *f;
     cache *c = NULL;
     const u8 *base = NULL;
-    size_t size = 0;
+    size_t size = 0, mapped = 0;
     bool view = false;
     u32 i, sum;
     int err = 0;
@@ -406,6 +334,18 @@ static cache *read_file(const char *path, u8 origin, const char **why)
     if (!g_test_copy) {
         base = (const u8 *)mg_file_map_code(path, &size);
         view = base != NULL;
+        if (view) mapped = size;
+    }
+    /*
+     * Where the host runs no code from a file's view (iOS but 6), a view to copy the methods from: read whole, the two files of Google
+     * Play held 9.3 MB of an iPad 2's memory for good, with the copies of what had been taken from them beside.
+     */
+    if (!base && !g_test_copy && (f = mg_file_open(path, MG_O_READ, &err)) != NULL) {
+        void *at = NULL;
+        base = (const u8 *)mg_file_map(f, 0, (size_t)st.size, &at, &mapped);
+        if (base) size = (size_t)st.size;
+        else mapped = 0;
+        mg_file_close(f);
     }
     if (!base) base = mg_file_read_all(path, &size);
     if (!base) REFUSE("it could not be read");
@@ -428,6 +368,7 @@ static cache *read_file(const char *path, u8 origin, const char **why)
     c->origin = origin;
     c->base = base;
     c->size = size;
+    c->mapped = mapped;
     c->view = view;
     c->h = (const file_header *)(const void *)base;
     c->hc = h;
@@ -455,10 +396,7 @@ static cache *read_file(const char *path, u8 origin, const char **why)
     }
     return c;
 fail:
-    if (base) {
-        if (view) mg_section_unmap((void *)base, size);
-        else free((void *)base);
-    }
+    bytes_free(base, mapped);
     return NULL;
 #undef REFUSE
 }
@@ -487,8 +425,7 @@ void mg_dvm_jit_cache_load(void)
                 int starts = starts_read(g_paths[k]);
                 if (starts >= 3) {
                     /* (Nothing of it has run: let go of, and the file made anew.) */
-                    if (c->view) mg_section_unmap((void *)c->base, c->size);
-                    else free((void *)c->base);
+                    bytes_free(c->base, c->mapped);
                     free(c->dexes);
                     free((void *)c->used);
                     free(c->path);

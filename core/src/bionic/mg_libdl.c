@@ -4,6 +4,7 @@
 #include <stdio.h>
 
 #include "../ld/mg_ld_internal.h"
+#include "../mg_core.h"
 #include "mg_fd.h"
 #include "../ndk/mg_egl.h"
 #include "../zip/mg_zip.h"
@@ -14,7 +15,7 @@
 #pragma intrinsic(_ReturnAddress)
 #define DL_CALLER() _ReturnAddress()
 #else
-#define DL_CALLER() __builtin_return_address(0)
+#define DL_CALLER() MG_HOST_CALLER()      /* (through iOS's entries: mg_host.h) */
 #endif
 
 /* What dlopen returns for a system library: its symbols are the shims'. An old app that reads the linker's record at a handle
@@ -180,6 +181,22 @@ char *mg_dl_zip_entry_library(const char *path, char *why, size_t why_size)
 static void *open_from(const char *name, int flags, const void *caller);
 int mg_dvm_service_apk_scope(const char *apk);
 
+/* A library of a process that has ended is not loaded any more: nothing would run its code to the end. Nor is one that cannot run here (mg_ld_unfit). */
+static bool load_refused(const char *name)
+{
+    const char *unfit = mg_ld_unfit(name);
+    if (unfit) {
+        snprintf(g_dlerror, sizeof(g_dlerror), "dlopen failed: library \"%s\" does not run here: %s", name, unfit);
+        g_dlerror_set = true;
+        mg_note_once("ld: %s is not loaded: %s", name, unfit);
+        return true;
+    }
+    if (!mg_bionic_load_refused()) return false;
+    snprintf(g_dlerror, sizeof(g_dlerror), "dlopen failed: library \"%s\": the process of its code (pid %d) has ended", name, mg_bionic_process_pid(mg_ld_scope()));
+    g_dlerror_set = true;
+    return true;
+}
+
 static void *g_dlopen(const char *name, int flags) { return open_from(name, flags, DL_CALLER()); }
 
 static void *open_from(const char *name, int flags, const void *caller)
@@ -245,6 +262,7 @@ static void *open_from(const char *name, int flags, const void *caller)
         }
     }
     lib = mg_ld_find_lib(base);
+    if (!lib && load_refused(name)) return NULL;
     if (!lib && (own = mg_dl_own_library(name, NULL)) != NULL) {
         /* A file of the app's own, by its path: that file, as bionic opens it. */
         lib = mg_ld_load_file_at(own, name);
@@ -355,6 +373,7 @@ static void *g_android_dlopen_ext(const char *name, int flags, const void *info)
     base = base ? base + 1 : name;
     if (mg_bionic_is_system_lib(base)) return open_from(name, flags, caller);
     lib = mg_ld_find_lib(base);
+    if (!lib && load_refused(name)) return NULL;
     if (!lib && (x->flags & (DLEXT_RESERVED_ADDRESS | DLEXT_RESERVED_ADDRESS_HINT)) && x->reserved_addr) {
         if (!mg_ld_has_lib(base)) {
             set_error("dlopen failed: library \"%s\" not found", name);
@@ -389,6 +408,23 @@ static void *g_android_dlopen_ext(const char *name, int flags, const void *info)
     return lib;
 }
 
+/*
+ * The flag trace-dlsym: each symbol a library of the app's asks for by name, in which library, whether it is there and who asked. An app's packer that finds something
+ * missing gives up without a word (360's libjiagu.so: "JNI_ERR returned from JNI_OnLoad"), and what it looked for last is what to look at.
+ */
+const char *megler_data_dir(void);
+static void trace_dlsym(void *handle, const char *name, const void *found, const void *caller)
+{
+    static volatile i32 on = -1;
+    const char *who = NULL, *in;
+    const void *at = NULL, *base = NULL;
+    if (on < 0 && megler_data_dir()[0]) on = mg_flag("trace-dlsym") ? 1 : 0;
+    if (on <= 0) return;
+    mg_ld_symbol_at(caller, &who, &at, &base);
+    in = !handle || handle == G_RTLD_DEFAULT ? "any library" : handle == G_RTLD_NEXT || handle == G_RTLD_NEXT64 ? "the next library" : handle == SYSTEM_HANDLE ? "the system's" : mg_ld_lib_path((mg_lib *)handle);
+    mg_info("dlsym: %s in %s: %p, asked at %s+0x%x", name, in, found, who ? who : "?", (unsigned)((mg_addr)caller - (mg_addr)base));
+}
+
 static void *g_dlsym(void *handle, const char *name)
 {
     void *p;
@@ -409,6 +445,7 @@ static void *g_dlsym(void *handle, const char *name)
          */
         if (handle == SYSTEM_HANDLE || !handle || handle == G_RTLD_DEFAULT) mg_note_once("dl: dlsym(%s) found nothing, in the system's libraries or the app's", name);
     }
+    trace_dlsym(handle, name, p, DL_CALLER());
     return p;
 }
 
@@ -443,7 +480,11 @@ static int g_dladdr(const void *addr, g_dl_info *info)
        file it was loaded from -- Facebook's libdexload.so finds lib-compressed by the folder of its own.) */
     if (lib && mg_ld_lib_of(addr)) lib = mg_ld_lib_path(mg_ld_lib_of(addr));
     /* (A system function: libc.so's, as Android's dladdr names it -- ld/mg_ld_debug.c.) */
-    if (!lib && !mg_ld_system_symbol_at(addr, &lib, &sym, &sym_addr, &base)) return 0;
+    if (!lib && !mg_ld_system_symbol_at(addr, &lib, &sym, &sym_addr, &base)) {
+        mg_trace("dladdr(%p): none's", addr);
+        return 0;
+    }
+    mg_trace("dladdr(%p): %s at %p, %s", addr, lib, base, sym ? sym : "no symbol");
     info->dli_fname = lib;
     info->dli_fbase = base;
     info->dli_sname = sym;

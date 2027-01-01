@@ -126,7 +126,7 @@ public final class PhoneSettings {
                 android.util.Log.i("Megler", "airplane mode on: the Wi-Fi radio " + (wifiOn ? wifiOff ? "turned off" : "NOT turned off" : "was off")
                         + ", Bluetooth's " + (btOn ? btOff ? "turned off" : "NOT turned off" : "was off") + "; the cellular radio is Windows' alone");
             }, "Megler airplane mode").start();
-            say(c, "Airplane mode: Wi-Fi and Bluetooth are off. Windows doesn't let an app turn off the phone's mobile network.");
+            say(c, Words.of("Airplane mode: Wi-Fi and Bluetooth are off. Windows doesn't let an app turn off the phone's mobile network."));
         } else if (!on && radios != null) {
             Defaults.set("airplane_radios", null);
             new Thread(() -> {
@@ -145,14 +145,14 @@ public final class PhoneSettings {
             if (sMediaVolumeSaid) return;
             sMediaVolumeSaid = true;
         }
-        say(ContextImpl.app(), "Windows keeps the phone's media volume: set it with the phone's volume keys.");
+        say(ContextImpl.app(), Words.of("Windows keeps the phone's media volume: set it with the phone's volume keys."));
     }
     private static boolean sMediaVolumeSaid;
 
     /** AlarmManager.setTime or setTimeZone, which Windows keeps to itself: the user told, nothing changed. */
     public static void clockRefused(String what) {
         android.util.Log.w("Megler", "the phone's " + what + " is Windows' own, which an app may not set: not changed");
-        say(ContextImpl.app(), "Windows keeps the phone's " + what + "; an app can't change it.");
+        say(ContextImpl.app(), Words.here("Windows keeps the phone's " + what + "; an app can't change it."));
     }
 
     private static void say(android.content.Context c, String text) {
@@ -192,7 +192,7 @@ public final class PhoneSettings {
             android.util.Log.i("Megler", "Display size: the apps' density " + sDensity + " dpi (the screen's own " + Native.screenDpi() + ")");
             // (the resources made so far take it, as the screen's own changes are given to them)
             android.util.DisplayMetrics m = new android.util.DisplayMetrics();
-            m.setToDefaults();
+            m.meglerScreen();
             android.content.res.Resources.meglerScreenChanged(Screen.screenNow(), m);
         }
     }
@@ -213,14 +213,17 @@ public final class PhoneSettings {
     private static boolean sWindowAwake;       /* what the shell was told last of the windows alone (false until said) */
     private static final Runnable AWAKE = () -> { sAwakePosted = false; awakeNow(); };
 
+    /** When the last one came (SystemClock.uptimeMillis; 0 before the first). */
+    static long lastInput() { return sInputAt; }
+    private static volatile long sInputAt;
     /** A touch or a key (AppRunner.deliver): the timeout starts again, and the screen is wanted on again if it was let go. */
     public static void input() {
-        sLastInput = android.os.SystemClock.uptimeMillis();
+        sInputAt = sLastInput = android.os.SystemClock.uptimeMillis();
         if (!sAwake) awakeNow();
     }
 
-    /** A window's keep-screen-on changed (megler.ViewRoot): looked at again on the main thread's next turn. */
-    public static void windowsChanged() {
+    /** A window's keep-screen-on changed (megler.ViewRoot), or a wake lock of the screen's (android.os.PowerManager): looked at again on the main thread's next turn. */
+    public static synchronized void windowsChanged() {
         if (sAwakePosted) return;
         sAwakePosted = true;
         post(AWAKE);
@@ -248,7 +251,8 @@ public final class PhoneSettings {
         } catch (RuntimeException e) {
             stay = 0;
         }
-        boolean window = ViewRoot.keepsScreenOn(), charging = stay != 0 && Native.battery()[3] != 0, touched = now - sLastInput < timeout;
+        // (A wake lock of the screen's, too, while the app has a window to be seen.)
+        boolean window = ViewRoot.keepsScreenOn() || android.os.PowerManager.meglerScreenHeld() && AppRunner.top() != null, charging = stay != 0 && Native.battery()[3] != 0, touched = now - sLastInput < timeout;
         boolean awake = window || charging || touched;
         if (awake != sAwake) {
             sAwake = awake;

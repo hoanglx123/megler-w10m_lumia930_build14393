@@ -188,10 +188,15 @@ static u32 obj_GetInterface(sl_itf *self, const sl_iid *iid, void **out)
     return itf ? SL_OK : SL_FEATURE_UNSUPPORTED;
 }
 
+static u32 rec_realize(sl_object *o);
+
 static u32 obj_Realize(sl_itf *self, u32 async)
 {
     (void)async;
-    if (self->obj->kind == OBJ_RECORDER) REC_SAY("Realize");
+    if (self->obj->kind == OBJ_RECORDER) {
+        REC_SAY("Realize");
+        return rec_realize(self->obj);
+    }
     return SL_OK;
 }
 
@@ -291,6 +296,7 @@ static void file_prime(sl_object *o)
 static MG_HOSTCB void file_thread(void *arg)
 {
     sl_object *o = (sl_object *)arg;
+    mg_thread_set_priority(NULL, 2);
     mg_lock_acquire(&o->file_lock);
     while (!o->file_dead && o->dec) {
         if (o->voice && o->play_state != 1 && o->file_primed && !o->file_ended && mg_voice_queued(o->voice) < FILE_BUFS) {
@@ -905,8 +911,10 @@ static const void *const g_config_table[] = {
  * An audio recorder: the microphone's sound into the app's own buffers. The app queues buffers (Enqueue), sets the
  * recorder recording, and is called back once for each buffer filled, where it takes the sound and queues the buffer
  * again (WebRTC: two buffers of ten milliseconds queued before SetRecordState(RECORDING), then one more from each
- * callback). As on Android, what is heard while no buffer is queued is dropped; stopping leaves the queue as it is and
- * Clear empties it; a callback may still be running when SetRecordState(STOPPED) returns, and none is once Destroy has.
+ * callback). As on Android, what is heard while no buffer is queued waits for one -- there in its AudioRecord, here in the
+ * microphone's ring, REC_WAITS_MS of it at the most: it was dropped once, and an app that queues its buffers from another
+ * thread than the callback's, or whose thread had no processor just then, had its user's voice in pieces. Stopping leaves
+ * the queue as it is and Clear empties it; a callback may still be running when SetRecordState(STOPPED) returns, and none is once Destroy has.
  *
  * A thread of the recorder's own does it, started the first time the recorder records. It asks the shell for the
  * microphone as an AudioRecord does (mg_mic.c: at the rate and in the channels the app's format names, so nothing is
@@ -934,6 +942,7 @@ typedef struct sl_recorder {
     u32 index;                         /* buffers filled and handed back since the last Clear */
     u64 frames;                        /* heard while recording: GetPosition */
     u32 mic;                           /* the recording's token while the thread hears the microphone (mg_mic_start) */
+    bool silent;                       /* the user has taken the microphone from the app, which is not told so (rec_realize) */
     bool has_thread, dead, in_callback;
     u32 thread;                        /* the recorder's thread, as mg_thread_self_id says it there */
     u32 preset, performance;           /* SL_ANDROID_KEY_RECORDING_PRESET, SL_ANDROID_KEY_PERFORMANCE_MODE */
@@ -941,6 +950,7 @@ typedef struct sl_recorder {
 } sl_recorder;
 
 #define REC_RECORDING 3u
+#define REC_WAITS_MS 400
 
 /*
  * What was heard, into the app's buffers in the order they were queued; each one filled is handed back through the
@@ -976,14 +986,26 @@ static void rec_deliver(sl_object *o, u32 starts, const u8 *data, u32 bytes)
     }
 }
 
+/* So many of `most` frames there is room for in the buffers queued: no more is taken from the microphone than they hold. */
+static int rec_room(const sl_object *o, int most)
+{
+    const sl_recorder *r = o->rec;
+    const u32 frame = (u32)r->channels * (r->is_float ? 4u : 2u);
+    u32 i, bytes = 0;
+    for (i = 0; i < r->count && bytes < (u32)most * frame; i++) bytes += r->buffers[(r->head + i) % r->cap].size;
+    bytes -= r->filled < bytes ? r->filled : bytes;
+    /* (Less than a frame, of a buffer of an odd size: it is filled, and what is over is lost with it.) */
+    return bytes / frame >= (u32)most || bytes < frame ? most : (int)(bytes / frame);
+}
+
 static MG_HOSTCB void recorder_thread(void *arg)
 {
     sl_object *o = (sl_object *)arg;
     sl_recorder *r = o->rec;
     const int chunk = o->rate / 100;                       /* frames taken at a time: 10 ms */
-    const int samples = chunk * r->channels;
-    i16 *heard = (i16 *)mg_alloc(sizeof(i16) * (size_t)samples);
-    float *as_float = r->is_float ? (float *)mg_alloc(sizeof(float) * (size_t)samples) : NULL;
+    i16 *heard = (i16 *)mg_alloc(sizeof(i16) * (size_t)(chunk * r->channels));
+    float *as_float = r->is_float ? (float *)mg_alloc(sizeof(float) * (size_t)(chunk * r->channels)) : NULL;
+    mg_thread_set_priority(NULL, 2);                       /* (as Android's threads for sound: ndk/mg_audio.c) */
     mg_lock_acquire(&r->lock);
     r->thread = mg_thread_self_id();
     for (;;) {
@@ -994,28 +1016,35 @@ static MG_HOSTCB void recorder_thread(void *arg)
         if (r->dead) break;
         starts = r->starts;
         mg_lock_release(&r->lock);
-        mic = mg_mic_start(h, o->rate, r->channels);
+        mic = r->silent ? 0 : mg_mic_start(h, o->rate, r->channels);
         mg_info("audio: the app records through OpenSL ES at %d Hz in %d channel%s: %s", o->rate, r->channels, r->channels == 2 ? "s" : "",
                 mic ? "the microphone hears" : h->start ? "the microphone was refused; the app records silence" : "no microphone here; the app records silence");
         next = mg_time_monotonic_ns();
         mg_lock_acquire(&r->lock);
         r->mic = mic;
         while (!r->dead && r->state == REC_RECORDING && r->starts == starts) {
-            int got, i;
+            int got, i, samples;
+            if (mic && !r->count) {
+                while (!r->dead && r->state == REC_RECORDING && r->starts == starts && !r->count) mg_cond_wait(&r->changed, &r->lock);
+                mg_mic_keep(mic, (u32)o->rate * (u32)r->channels / 1000u * REC_WAITS_MS);
+                next = mg_time_monotonic_ns();
+                continue;
+            }
+            samples = (mic ? rec_room(o, chunk) : chunk) * r->channels;
             mg_lock_release(&r->lock);
             got = mg_mic_read(mic, heard, samples, true);
             mg_lock_acquire(&r->lock);
             if (got < samples) {
                 /* Nothing to hear (no microphone, refused, taken over by another recording): silence, at its pace. */
                 memset(heard + got, 0, sizeof(i16) * (size_t)(samples - got));
-                next += 10000000ull;
+                next += (u64)(samples / r->channels) * 1000000000ull / (u32)o->rate;
                 while (!r->dead && r->state == REC_RECORDING && r->starts == starts && (now = mg_time_monotonic_ns()) < next)
                     mg_cond_wait_ns(&r->changed, &r->lock, next - now);
                 now = mg_time_monotonic_ns();
                 if (now > next && now - next > 200000000ull) next = now;
             } else next = mg_time_monotonic_ns();
             if (r->dead || r->state != REC_RECORDING || r->starts != starts) break;
-            r->frames += (u64)chunk;
+            r->frames += (u64)(samples / r->channels);
             if (as_float) {
                 for (i = 0; i < samples; i++) as_float[i] = (float)heard[i] / 32768.0f;
                 rec_deliver(o, starts, (const u8 *)as_float, (u32)samples * 4u);
@@ -1032,6 +1061,16 @@ static MG_HOSTCB void recorder_thread(void *arg)
 }
 
 /* SLDataSink is laid out as SLDataSource is: a locator and a format. */
+/* An app without RECORD_AUDIO gets no recorder: Android's library makes its AudioRecord here, and answers so where that fails. */
+static u32 rec_realize(sl_object *o)
+{
+    const int use = mg_mic_asks ? mg_mic_asks() : 0;
+    o->rec->silent = use > 0;
+    if (use >= 0) return SL_OK;
+    mg_info("audio: the app has no permission to record (RECORD_AUDIO): its OpenSL ES recorder is refused");
+    return SL_CONTENT_UNSUPPORTED;
+}
+
 static u32 eng_CreateAudioRecorder(sl_itf *self, sl_itf **out, const g_data_source *src, const g_data_source *sink, u32 n, const void *ids,
                                    const void *req)
 {
@@ -1195,7 +1234,7 @@ static u32 recq_Enqueue(sl_itf *self, void *buffer, u32 size)
         rec_buffer *b = &r->buffers[(r->head + r->count) % r->cap];
         b->data = (u8 *)buffer;
         b->size = size;
-        r->count++;
+        if (!r->count++) mg_cond_broadcast(&r->changed);
     }
     say = r->enqueues < 4 || (result != SL_OK && r->enqueues < 16);
     if (say) r->enqueues++;

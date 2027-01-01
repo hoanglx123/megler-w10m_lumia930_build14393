@@ -13,9 +13,12 @@ extern "C" {
 /* What the running Java app has done so far: pictures handed to the shell, and turns of its main loop that asked for input. */
 typedef struct mg_java_stats {
     volatile i32 frames;
-    volatile i32 polls;
+    volatile i32 polls;                /* turns of the main loop */
+    volatile i32 idle_ms;              /* what it has waited in them for something to do, the wait it is in now among it */
 } mg_java_stats;
 void mg_java_get_stats(mg_java_stats *out);
+/* A file of the apps folder (megler_run_config.apps_dir), whole: read again only where it is not the one read before (mg_java.c). Freed by who asks; NULL where there is none. */
+u8 *mg_java_apps_read(const char *path, size_t *size);
 /*
  * For the tests: every frame a window draws in part (its dirty region) is checked against the same frame drawn whole, and a
  * difference is a line in the log ("ViewRoot: ... drawn in part missed"). Set before the app starts. Costs a second drawing
@@ -38,12 +41,16 @@ void mg_java_suspending(void);
  */
 struct mg_zip;
 const struct mg_zip *mg_java_apk(int number);
+/* That APK's file on the host, and whether it is one of the app's own, its base or a split, and none that the framework added (Google Play services', the WebView's). NULL: there is none. */
+const char *mg_java_apk_path(int number, bool *own);
 
 /*
  * The shell's keyboard (megler.h, megler_keyboard_host): text, editing keys, the keyboard put away by the user, and how much of
  * the surface it covers. From any thread; queued for the app's main thread. Nothing happens when no Java app runs.
  */
 void mg_java_text(const char *utf8);
+/* megler_notification_answer: queued for the app's main thread (megler.Notifications, Native.pollNotified); false when no Java app runs. */
+bool mg_java_notified(const char *key, int what, const char *reply);
 /* megler_sms_received, megler_call_logged: queued for the app's main thread (megler.Phone, Native.pollPhone). */
 void mg_java_phone_sms(const char *from, const char *body, i64 time_ms);
 void mg_java_phone_call(const char *number, i64 time_ms, int type, int duration_s);
@@ -53,6 +60,8 @@ void mg_java_text_key(int key);
 void mg_java_keyboard_closed(void);
 /* An activity of the app another app asks for (megler_start_activity): started from the main loop. */
 void mg_java_start_activity(const char *activity_class);
+/* The next of them taken, as the main loop does (activities first, then what is asked out of sight, the oldest first); false: none. */
+bool mg_java_request_take(char *name, size_t size);
 void mg_java_keyboard_height(int pixels);
 /* How much of each edge of the surface the phone's bars cover (megler.h, megler_set_insets). Kept for the next app when none runs. */
 void mg_java_set_insets(int left, int top, int right, int bottom);
@@ -60,6 +69,8 @@ void mg_java_set_insets(int left, int top, int right, int bottom);
 void mg_java_redraw(void);
 /* The phone's accent colour and night (megler.h, megler_set_theme), for the next app to read as it starts. */
 void mg_java_set_theme(uint32_t accent_argb, bool night);
+/* The phone's modem firmware (megler.h, megler_set_radio_version), for Build.getRadioVersion and gsm.version.baseband. */
+void mg_java_set_radio_version(const char *version);
 /*
  * Memory running short, told to the app as Android tells it (mg_java.c, memory_look): the onTrimMemory level for the
  * addresses free and their largest stretch (where `addresses`: a 32-bit host) and the use against the limit (where there is
@@ -67,6 +78,10 @@ void mg_java_set_theme(uint32_t accent_argb, bool night);
  * by, in MB (-1: as measured; the limit's -1 leaves the use measured too).
  */
 int mg_java_trim_level(bool addresses, u32 free_mb, u32 largest_mb, u64 used, u64 limit, bool *recovered);
+int mg_java_room_level(u64 room, bool *recovered);
+void mg_java_memory_room_test(int mb);
+/* Whether the address space is to be walked again for it: `since` ns after a walk that took `took` ns and found `free_mb` MB free, the app holding `grown` bytes more. */
+bool mg_java_walk_due(u64 since, u64 took, u32 free_mb, u64 grown);
 void mg_java_memory_measures_test(int free_mb, int largest_mb, int used_mb, int limit_mb);
 /*
  * The threads by name, as the census says them ("java: threads by name"): the runtime's by their java.lang.Thread's names,
@@ -76,8 +91,17 @@ bool mg_java_threads_by_name(char *out, size_t cap);
 
 /* mg_java_sqlite.c: megler.Sqlite's native methods, on the SQLite compiled into the core -- or, in a build without it, their refusal. */
 const mg_jhle *mg_java_sqlite_natives(void);
+const mg_jhle *mg_java_window_natives(void);
 /* android.app.NativeActivity and android.view.InputQueue: an app's own activity on top of NativeActivity (mg_java_ndk.c). */
 const mg_jhle *mg_java_ndk_natives(void);
+/* megler.media.ReaderTexture: the pictures of image readers, native code's and Java's (mg_java_images.c). */
+const mg_jhle *mg_java_images_natives(void);
+const mg_jhle *mg_java_nmedia_natives(void);   /* drivers/mg_java_nmedia.c: native code's decoders and media files */
+/* The Surface of a native window that is a view's or a texture's, as ANativeWindow_toSurface gives it; NULL for one that is neither. */
+struct mg_nwindow;
+struct mg_jobj *mg_java_window_surface(struct mg_nwindow *w);
+/* The android.hardware.HardwareBuffer of an AHardwareBuffer, which takes a reference of its own (mg_java_ndk.c); NULL for none. */
+mg_jobj *mg_java_hardware_buffer(void *buffer);
 /* megler.Audio: AudioTrack, MediaPlayer and SoundPool (mg_java_audio.c). */
 const mg_jhle *mg_java_audio_natives(void);
 
@@ -87,6 +111,9 @@ const mg_jhle *mg_java_audio_natives(void);
  */
 const mg_jhle *mg_java_media_natives(void);
 void mg_java_media_set_host(const megler_codec_host *host);
+/* What was set (nothing in it where nothing was); and the natives of the encoders of pictures over it (mg_java_encode.c). */
+const megler_codec_host *mg_java_media_host(void);
+const mg_jhle *mg_java_encode_natives(void);
 /*
  * The same decoders without Java, as the natives use them, for the tests. A codec is made for a MIME type and configured
  * with what MediaFormat says (csd-0 to csd-2: NULL or empty when not there); each decode is one queued buffer with
@@ -116,6 +143,8 @@ int mg_mcodec_gpu_decodes(int kind);
  */
 void mg_java_compat_decide(const char *package, bool flutter, int min_sdk);
 const char *mg_java_compat_name(void);
+/* The app is told of no decoder of H.265 (MediaCodecList). */
+bool mg_java_compat_no_h265(void);
 int mg_java_compat_sdk(void);
 void mg_java_compat_props_each(void (*fn)(const char *name, const char *value, void *user), void *user);
 /*
@@ -140,8 +169,14 @@ bool mg_mcodec_frame_on_gpu(const mg_mframe *f);
 /* The frame's picture shown as the newest of the gfx host's texture `texture_id`, where it is on the graphics processor:
    megler_codec_host.show_picture's 0 (not), 1 (for the view to draw) or 2 (shown already, under the views). */
 int mg_mcodec_frame_show(mg_mframe *f, i32 texture_id);
+/* An app's own picture in memory shown so (megler_codec_host.put_planes), with the same results; `planes` NULL: the window of `*keep` has no more. */
+int mg_mcodec_planes_show(void **keep, const megler_codec_planes *planes, i32 texture_id);
 /* A picture into memory of the core's bitmaps (B, G, R, A, top row first), as much of it as fits. */
 bool mg_mcodec_render(const megler_codec_picture *p, void *bgra, i32 width, i32 height, i32 stride);
+/* A picture on the graphics processor copied there into a texture another Direct3D device shares (megler_codec_host.copy_picture). */
+bool mg_mcodec_frame_copy(mg_mframe *f, void *shared);
+/* The same in Android's order, R, G, B, A. */
+bool mg_mcodec_render_rgba(const megler_codec_picture *p, void *rgba, i32 width, i32 height, i32 stride);
 void mg_mcodec_free_frame(mg_mframe *f);
 void mg_mcodec_flush(mg_mcodec *c);
 /* Whether the codec has failed for good (its AAC decoder could not be made again at a flush): MediaCodec's error state. */
@@ -163,6 +198,8 @@ void mg_java_camera_set_host(const megler_camera_host *host);
  * whether the app may have it (MEGLER_LOCATION_*, the user asked first with `ask`), start and stop, the newest fix.
  */
 const mg_jhle *mg_java_location_natives(void);
+/* megler.Rs (mg_java_rs.c): the loops of RenderScript's intrinsics. */
+const mg_jhle *mg_java_rs_natives(void);
 void mg_java_location_set_host(const megler_location_host *host);
 int mg_jlocation_access(bool ask);
 bool mg_jlocation_start(int interval_ms);
@@ -184,7 +221,7 @@ const mg_jhle *mg_java_wifi_natives(void);
 void mg_java_wifi_set_host(const megler_wifi_host *host);
 int mg_jwifi_state(bool ask);
 int mg_jwifi_scan(megler_wifi_network *out, int max, long long *time_ns);
-bool mg_jwifi_connection(megler_wifi_network *out);
+bool mg_jwifi_connection(megler_wifi_network *out, bool located);
 void mg_java_camera_close_all(void);
 /*
  * The same without Java, as the natives use them, for the tests. A camera is opened by its number and started at one of its
@@ -222,6 +259,9 @@ void mg_jcamera_counts(mg_jcamera *c, i64 *kept, i64 *dropped);
 bool mg_jcamera_focus(mg_jcamera *c, int mode);
 void mg_jcamera_torch(mg_jcamera *c, bool on);
 void mg_jcamera_close(mg_jcamera *c);
+/* The sizes the shell takes a photo at, the largest first (none: it takes none), and one of them: the JPEG file, to be freed; NULL where it took none. */
+int mg_jcamera_photo_sizes(mg_jcamera *c, megler_camera_size *out, int most);
+u8 *mg_jcamera_photo(mg_jcamera *c, int width, int height, int quality, int flash, size_t *size);
 
 /* mg_java_webview.c: what Android's platform gives the WebView besides Java (its library loader, its platform support). */
 const mg_jhle *mg_java_webview_natives(void);
@@ -234,7 +274,7 @@ const mg_jhle *mg_java_webview_natives(void);
  * another OpenGL ES, while no functor is drawn.
  */
 const void *mg_java_webview_draw_fn_table(void);
-i64 mg_java_webview_draw_functor(i32 functor, int left, int top, int width, int height);
+i64 mg_java_webview_draw_functor(i32 functor, int left, int top, int width, int height, bool solid);
 void mg_java_webview_wait_ms(int ms);
 void mg_java_webview_forget_egl(void);
 

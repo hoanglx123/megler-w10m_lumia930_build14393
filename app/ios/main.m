@@ -73,6 +73,14 @@ static BOOL g_databases_settled;
     NSURL *url = options[UIApplicationLaunchOptionsURLKey];
     NSString *demo = [[NSBundle mainBundle] pathForResource:@"megler-demo" ofType:@"apk"];
     NSString *seeded = [MGDataFolder() stringByAppendingPathComponent:@"demo-added"];
+    if (MGSeparateApk() && MGBackgroundFirstRequest()) {
+        /* Launched out of sight for another app's request: iOS ends it unless this returns within some twenty seconds (0x8badf00d,
+           "failed to launch in time"), of which the app in front, starting as well, left it four of the processor's. */
+        self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+        self.window.rootViewController = [[UIViewController alloc] init];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 10), dispatch_get_main_queue(), ^{ [self startSeparate:url]; });
+        return YES;
+    }
     if (MGSeparateApk()) return [self startSeparate:url];
     MGCoreInit();
     /* The first time, the demo the package carries (a NativeActivity drawing with OpenGL ES, following fingers and making a
@@ -96,6 +104,17 @@ static BOOL g_databases_settled;
         if (name.length) {
             [[NSFileManager defaultManager] removeItemAtPath:flag error:NULL];
             dispatch_async(dispatch_get_main_queue(), ^{ [self.library runNamed:name]; });
+        }
+    }
+    {
+        /* Flag google-play: "yes" or "no", the answer to the question whether to install Google Play (MGGoogle.h), as an
+           unattended run gives it; read once and removed. */
+        NSString *flag = [MGDataFolder() stringByAppendingPathComponent:@"flags/google-play"];
+        NSString *answer = [[NSString stringWithContentsOfFile:flag encoding:NSUTF8StringEncoding error:NULL]
+            stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if ([answer isEqualToString:@"yes"] || [answer isEqualToString:@"no"]) {
+            [[NSFileManager defaultManager] removeItemAtPath:flag error:NULL];
+            dispatch_async(dispatch_get_main_queue(), ^{ [self.library answerGooglePlay:[answer isEqualToString:@"yes"]]; });
         }
     }
     {

@@ -34,6 +34,7 @@ public final class AppResults {
     private static final class Awaited {
         Activity caller;
         int request;
+        Runnable back;             /* run instead of a result given to the caller */
         File result;
         String what;
     }
@@ -71,6 +72,42 @@ public final class AppResults {
         Log.i(TAG, "phone apps: " + caller.getClass().getName() + " waits for the result of " + w.what + " (request " + request + ")");
     }
 
+    /** `pkg`'s `activity`, which the shell is to start, brings this app back as it finishes, and `back` is run then: for a request that is no activity's. */
+    public static boolean await(String pkg, String activity, Runnable back) {
+        File dir = folder(pkg);
+        if (dir == null) return false;
+        dir.mkdirs();
+        Awaited w = new Awaited();
+        w.back = back;
+        w.result = new File(dir, activity + ".json");
+        w.what = pkg + "/" + activity;
+        w.result.delete();
+        if (!write(new File(dir, activity + ".caller"), Native.packageName())) return false;
+        sAwaited = w;
+        return true;
+    }
+
+    /** What activity `a` waits for of another app, for the activity made in its place once the system has ended the process (megler.KeptTask); null for nothing. */
+    static final class Awaiting {
+        final int request;
+        final String file, what;
+        private Awaiting(Awaited w) { request = w.request; file = w.result.getPath(); what = w.what; }
+    }
+    static Awaiting awaitedBy(Activity a) { return sAwaited != null && sAwaited.back == null && sAwaited.caller == a ? new Awaiting(sAwaited) : null; }
+    /** That activity, made again, waits for it as the one before did: the result comes once the other app has written it (resumed). */
+    static void awaitAgain(Activity caller, int request, String file, String what) {
+        final Awaited w = new Awaited();
+        w.caller = caller;
+        w.request = request;
+        w.result = new File(file);
+        w.what = what;
+        sAwaited = w;
+        resumed();
+    }
+
+    /** That app was not started after all. */
+    public static void forget() { sAwaited = null; }
+
     /** This app is in front again: the result, when the other app wrote it, goes to the activity that asked. */
     static void resumed() {
         Awaited w = sAwaited;
@@ -82,6 +119,11 @@ public final class AppResults {
         sAwaited = null;
         String text = read(w.result);
         w.result.delete();
+        if (w.back != null) {
+            Log.i(TAG, "phone apps: " + w.what + " has finished");
+            w.back.run();
+            return;
+        }
         if (w.caller.isFinishing() || w.caller.isDestroyed()) return;
         int code = Activity.RESULT_CANCELED;
         Intent data = null;
@@ -105,6 +147,9 @@ public final class AppResults {
         if (c != null && "activity-alias".equals(c.kind) && c.parentActivity != null) cls = c.parentActivity;
         synchronized (sRequested) { sRequested.add(cls); }
     }
+
+    /** Whether another app asked for `a` and is still to hear its result: kept with the page while the system may end this app (megler.KeptTask). */
+    static boolean isRequested(Activity a) { synchronized (sRequested) { return sRequested.contains(a.getClass().getName()); } }
 
     /** `a` finishes: when another app asked for it and waits for it, its result is written and that app comes to the front. */
     static void finished(Activity a) {

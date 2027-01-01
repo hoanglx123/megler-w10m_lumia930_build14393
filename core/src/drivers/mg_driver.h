@@ -24,11 +24,11 @@ typedef struct mg_driver {
     void (*set_paused)(bool paused);
     void (*set_focused)(bool focused);
     void (*stop)(void);
-    /* megler_back: Back, and what the app did with it (MEGLER_BACK_*); NULL where only megler_key has it. */
-    int (*back)(unsigned quiet_ms, unsigned max_ms);
+    /* megler_back: Back, and what the app did with it (MEGLER_BACK_*); NULL where only megler_key has it. `answered`, or NULL: megler_back_answered's, told by by_ms. */
+    int (*back)(unsigned quiet_ms, unsigned max_ms, unsigned by_ms, void (*answered)(int verdict, void *user), void *user);
     /*
-     * megler_set_surface: the surface is another size or turned (mg_run_surface has it now). Any thread; returns at once. NULL
-     * where the driver looks for it itself (the Java driver's main loop, at its next poll).
+     * megler_set_surface: the surface is another size or turned (mg_run_surface has it now). Any thread; returns at once. (The
+     * Java driver's main loop is woken by it, and looks.)
      */
     void (*resize)(void);
     /* megler_key_meta: a keyboard's key with its meta state; NULL where megler_key's will do (the meta state lost). */

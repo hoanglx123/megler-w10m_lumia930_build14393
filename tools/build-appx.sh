@@ -487,8 +487,8 @@ TESTS="$ROOT/core/tests"
 # One newest-header time for the core and its tests: they include each other
 # (mg_diag.c the tests' header, the tests the core's).
 CORE_HEADERS="$(newest_mtime "$ROOT/core" '*.h' '*.inc')"
-CORE_FLAGS=(/TC /std:c11 /W3 "/I$(w "$ZLIB")" "/I$(w "$ROOT/core/third_party/libxaac")")
-[ "$VS2017" = 1 ] && CORE_FLAGS=(/TC /W3 "/FI$(w "$ROOT/tools/vs2017/mg_vs2017.h")" "/I$(w "$ZLIB")" "/I$(w "$ROOT/core/third_party/libxaac")")
+CORE_FLAGS=(/TC /std:c11 /W3 "/I$(w "$ZLIB")" "/I$(w "$ROOT/core/third_party/libxaac")" "/I$(w "$ROOT/core/third_party/libvpx")")
+[ "$VS2017" = 1 ] && CORE_FLAGS=(/TC /W3 "/FI$(w "$ROOT/tools/vs2017/mg_vs2017.h")" "/I$(w "$ZLIB")" "/I$(w "$ROOT/core/third_party/libxaac")" "/I$(w "$ROOT/core/third_party/libvpx")")
 # SQLite is compiled into the core where its amalgamation is (build/sqlite/sqlite3.c: tools/sqlite-fetch.sh fetches it;
 # core/src/sqlite/mg_sqlite3.c includes it). Without it the package is built all the same, and a Java app that asks for
 # a database is told, once and in a sentence, that this build has none.
@@ -632,6 +632,11 @@ echo mg_dvm_interpret > "$BUILD/link/order.txt"
 # (On the desktop the interpreter is in the core's ELF, which this link does not see.)
 ORDER=("/ORDER:@$(w "$BUILD/link/order.txt")")
 [ "$DESKTOP" = 1 ] && ORDER=()
+# The stack of a thread that names no size is what the program's header says, link's 1 MB: Windows' own pools', XAML's, the graphics driver's, some
+# fifty in every app. The deepest of them used 320 KB (the log's "others' stacks of the program's"). In a 32-bit process, whose 2 GB of addresses a
+# large game fills, they get 512 KB.
+STACK=()
+case "$MACHINE" in [aA][rR][mM]|[xX]86) STACK=(/STACK:0x80000) ;; esac
 if [ "$VS2017" = 1 ]; then
   # (VS 2017: the processor affinity its Concurrency Runtime asks for, tools/vs2017/mg_vs2017_link.c.)
   mkdir -p "$OBJ/vs2017"
@@ -644,7 +649,7 @@ fi
 for o in "${OBJS_W[@]}"; do printf '"%s"\n' "$o"; done > "$BUILD/link/objects.rsp"
 "$LINK" /nologo "@$(w "$BUILD/link/objects.rsp")" "/OUT:$(w "$BUILD/link/Megler.exe")" "/PDB:$(w "$BUILD/link/Megler.pdb")" \
   "/MAP:$(w "$BUILD/link/Megler.map")" ${ORDER[@]+"${ORDER[@]}"} /DEBUG /OPT:REF /OPT:ICF /INCREMENTAL:NO \
-  /APPCONTAINER /SUBSYSTEM:WINDOWS "/MACHINE:$MACHINE" /DYNAMICBASE /NXCOMPAT /MANIFEST:NO \
+  /APPCONTAINER /SUBSYSTEM:WINDOWS "/MACHINE:$MACHINE" /DYNAMICBASE /NXCOMPAT /MANIFEST:NO ${STACK[@]+"${STACK[@]}"} \
   WindowsApp.lib OneCoreUAP.lib d3d11.lib dxgi.lib mfplat.lib mfreadwrite.lib mfuuid.lib d2d1.lib dwrite.lib \
   /DELAYLOAD:oleaut32.dll /DELAYLOAD:xaudio2_9.dll /DELAYLOAD:mfplat.dll /DELAYLOAD:mfreadwrite.dll \
   /DELAYLOAD:d2d1.dll /DELAYLOAD:dwrite.dll /DELAYLOAD:mmdevapi.dll delayimp.lib \
@@ -825,14 +830,20 @@ cp "$BUILD/link/Megler.map" "$ROOT/build/maps/Megler_${VERSION}_${ARCHNAME}.map"
 echo "arch=$PKGARCH xbox=$XBOX auto=${AUTO_MODES:-none} java=$JAVA libcore=$LIBCORE$([ "$RT" = 1 ] && echo " rt=1")" > "$ROOT/build/maps/Megler_${VERSION}_${ARCHNAME}.txt"
 echo "    map: build/maps/Megler_${VERSION}_${ARCHNAME}.map"
 
+# The core's ELF goes into the package without its static symbols and DWARF, which are three quarters of it (44 MB: 11) and of its copy in every app's own package. What the loader reads, the dynamic
+# symbols, stays. The whole one is kept beside the map, packed: Megler_<version>_<ARCH>.<name>.gz.
+stage_core() {
+  local whole="$1" name="$2" llvm="${MEGLER_LLVM:-/c/Program Files/LLVM/bin}" kept="$ROOT/build/maps/Megler_${VERSION}_${ARCHNAME}.$2.gz"
+  gzip -1 -c "$whole" > "$kept" || return 1
+  "$llvm/llvm-objcopy.exe" --strip-all "$(w "$whole")" "$(w "$STAGE/$name")" || return 1
+  echo "    $name: $(stat -c %s "$STAGE/$name") bytes of its $(stat -c %s "$whole"), the core of Android's $3 ABI; the whole one: build/maps/${kept##*/}"
+}
+
 cp "$BUILD/link/Megler.exe" "$STAGE/"
-if [ "$DESKTOP" = 1 ]; then
-  cp "$DESKTOP_OUT/app/megler-core.so" "$STAGE/"
-  echo "    megler-core.so: $(stat -c %s "$STAGE/megler-core.so") bytes, the core of Android's $ABI ABI"
-fi
+if [ "$DESKTOP" = 1 ]; then stage_core "$DESKTOP_OUT/app/megler-core.so" megler-core.so "$ABI" || exit 1; fi
 if [ -n "$ARM64_RUNTIME_DLL" ]; then
   cp "$ARM64_RUNTIME_DLL" "$STAGE/megler-arm64-runtime.dll"
-  cp "$ARM64_CORE_OUT/app/megler-core.so" "$STAGE/megler-core-arm64.so"
+  stage_core "$ARM64_CORE_OUT/app/megler-core.so" megler-core-arm64.so arm64-v8a || exit 1
   echo "    ARM64 translation preview: runtime DLL and ARM64 core staged"
 fi
 # The Android root of the package's ABI (tools/dvm-android-root.sh --abi).

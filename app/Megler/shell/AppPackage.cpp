@@ -447,6 +447,11 @@ std::wstring meglerFamilyName() {
     return !single().megler.empty() ? single().megler : L"Megler_" + std::wstring(id.PublisherId());
 }
 
+bool handoverWaits() {
+    const std::wstring shared = sharedFolder();
+    return !single().package.empty() && !shared.empty() && files::exists(shared + L"\\handover\\" + widen(single().package) + L"\\complete");
+}
+
 void takeHandover() {
     const SingleApp& app = single();
     const std::wstring shared = sharedFolder();
@@ -1974,6 +1979,8 @@ void verifyServiceApkLater(const std::string& name) {
     static std::atomic<bool> asked{false};
     if (asked.exchange(true)) return;
     std::thread([name] {
+        // (Not while the app starts, whose processor time this would share: each of the phone's hundred packages is asked for.)
+        std::this_thread::sleep_for(std::chrono::seconds(20));
         try {
             winrt::init_apartment(winrt::apartment_type::multi_threaded);
         } catch (...) {

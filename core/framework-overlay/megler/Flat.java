@@ -112,15 +112,35 @@ public final class Flat {
         /** The object, made by `l`'s class of its name; null where it has none, or it cannot be read. */
         public Object by(ClassLoader l) {
             if (l == null || l == LATER) return null;
-            Object o = cls == null ? serializable(bytes, l) : create(cls, bytes, table, l, live);
+            if (cls == null) { Object o = serializable(bytes, l); return o == DROPPED ? null : o; }
+            java.util.IdentityHashMap<Object, java.util.List<android.os.ParcelFileDescriptor>> made = new java.util.IdentityHashMap<>(0);
+            Object o = create(cls, bytes, table(made), l, live, made);
             return o == DROPPED ? null : o;
+        }
+        /* The table for one who makes the object: the descriptors in it duplicated, since another may make it as well. `made`: what closes those nobody reads. */
+        private Object[] table(java.util.IdentityHashMap<Object, java.util.List<android.os.ParcelFileDescriptor>> made) {
+            Object[] t = table;
+            for (int k = 0; k < table.length; k++) {
+                if (!(table[k] instanceof android.os.ParcelFileDescriptor)) continue;
+                if (t == table) t = table.clone();
+                t[k] = null;
+                try {
+                    android.os.ParcelFileDescriptor d = ((android.os.ParcelFileDescriptor) table[k]).dup();
+                    t[k] = d;
+                    made.put(d, new ArrayList<>(java.util.Collections.singletonList(d)));
+                } catch (IOException e) {
+                    Log.w(TAG, from() + ": a descriptor of its " + cls + " is gone (" + e + ")");
+                }
+            }
+            return t;
         }
         /** The same by the class whose CREATOR that is. */
         public Object by(Parcelable.Creator<?> c) {
             if (cls == null) return null;
             Parcel p = Parcel.obtain();
             try {
-                p.meglerRestore(bytes, table, null, live);
+                java.util.IdentityHashMap<Object, java.util.List<android.os.ParcelFileDescriptor>> made = new java.util.IdentityHashMap<>(0);
+                p.meglerAgain().meglerRestore(bytes, table(made), made, live);
                 return c.createFromParcel(p);
             } finally {
                 p.recycle();
@@ -226,6 +246,27 @@ public final class Flat {
             Log.w(TAG, "an intent from another app cannot be read: " + e);
             return null;
         } finally { ended(outer); }
+    }
+
+    // ---- an activity's saved state and its intent, for the app run again (megler.KeptTask)
+
+    /** The state as bytes; what of it cannot go (a Binder) is left out, and said once for its class. Never null. */
+    static byte[] state(Bundle b) { return kept(new Intent().putExtra("state", b)); }
+    /** The same of an activity's intent. */
+    static byte[] kept(Intent i) {
+        final Boolean was = QUIET.get();
+        QUIET.set(Boolean.TRUE);
+        try { return intent(i); }
+        finally { if (was == null) QUIET.remove(); else QUIET.set(was); }
+    }
+    /** The state those bytes are, its objects made by `l`'s classes; null for bytes that are none. */
+    static Bundle state(byte[] bytes, ClassLoader l) {
+        final String was = FROM.get();
+        FROM.set("a page's saved state");
+        try {
+            final Intent i = intent(bytes, l);
+            return i == null ? null : i.getBundleExtra("state");
+        } finally { if (was == null) FROM.remove(); else FROM.set(was); }
     }
 
     // ---- a parcel's table of objects, for the bytes Parcel.marshall gives
@@ -724,7 +765,9 @@ public final class Flat {
             long start = tag == ASSET ? in.readLong() : 0, length = tag == ASSET ? in.readLong() : -1;
             java.io.FileDescriptor fd = live.readDescriptor(in);
             if (fd == null) return null;
-            android.os.ParcelFileDescriptor made = android.os.ParcelFileDescriptor.meglerAdopt(fd);
+            // (One by itself, as a ParcelFileDescriptor writes its own: kept until the object it is in is read, Parcel.taken.)
+            if (!wrapped && NOW.get().made == null) return fd;
+            android.os.ParcelFileDescriptor made = wrapped ? android.os.ParcelFileDescriptor.meglerAdopt(fd) : android.os.ParcelFileDescriptor.meglerKeeper(fd);
             if (NOW.get().made != null) NOW.get().made.add(made);
             return tag == ASSET ? new android.content.res.AssetFileDescriptor(made, start, length) : wrapped ? made : fd;
         }
@@ -826,7 +869,16 @@ public final class Flat {
             byte[] b = bytes(in);
             Object[] table = new Object[count(in)];
             for (int k = 0; k < table.length; k++) { Object x = readValue(in, l, depth + 1); table[k] = x == DROPPED ? null : x; }
-            return l == LATER && platforms(cls) == null ? new Unread(cls, b, table, live()) : create(cls, b, table, l, live());
+            if (l == LATER && platforms(cls) == null) {
+                // (A descriptor by itself stays with what kept it: who makes the object has a duplicate, Unread.table.)
+                ArrayList<android.os.ParcelFileDescriptor> made = NOW.get() == null ? null : NOW.get().made;
+                for (int k = 0; made != null && k < table.length; k++) {
+                    if (!(table[k] instanceof java.io.FileDescriptor)) continue;
+                    for (android.os.ParcelFileDescriptor d : made) if (d.getFileDescriptor() == table[k]) { table[k] = d.meglerHolds(); break; }
+                }
+                return new Unread(cls, b, table, live());
+            }
+            return create(cls, b, table, l, live(), null);
         }
         default: throw new IOException("an unknown value, " + tag);
         }
@@ -847,13 +899,14 @@ public final class Flat {
     }
 
     /* The Parcelable of the reader's class `cls`, read by its CREATOR from the bytes and the table its writer gave. */
-    private static Object create(String cls, byte[] bytes, Object[] table, ClassLoader l, Live live) {
+    private static Object create(String cls, byte[] bytes, Object[] table, ClassLoader l, Live live,
+                                 java.util.IdentityHashMap<Object, java.util.List<android.os.ParcelFileDescriptor>> made) {
         Parcel p = Parcel.obtain();
         try {
             Class<?> k = named(cls, true, l);
             Object creator = k.getField("CREATOR").get(null);
             if (!(creator instanceof Parcelable.Creator)) throw new IllegalStateException("it has no CREATOR");
-            p.meglerRestore(bytes, table, null, live);
+            p.meglerAgain().meglerRestore(bytes, table, made, live);   // (the descriptors in it: what holds this keeps them)
             return creator instanceof Parcelable.ClassLoaderCreator ? ((Parcelable.ClassLoaderCreator<?>) creator).createFromParcel(p, l == THEIRS ? k.getClassLoader() : l)
                 : ((Parcelable.Creator<?>) creator).createFromParcel(p);
         } catch (Throwable t) {

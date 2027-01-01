@@ -6,9 +6,11 @@
 
 #include "artvm/mg_aot.h"
 #include "bionic/mg_bionic.h"
+#include "bionic/mg_net.h"
 #include "mg_core.h"
 #include "host/mg_host.h"
 #include "drivers/mg_java.h"
+#include "drivers/mg_java_gfx.h"
 #include "dvm/mg_dvm.h"
 #include "ndk/mg_egl.h"
 #include "run/mg_run.h"
@@ -74,21 +76,85 @@ int mg_api_fork_locks(mg_lock **out, int max)
     return 1;
 }
 
+/*
+ * What is in that folder, listed and kept a tenth of a second, or until this process makes, renames or removes a file
+ * there (mg_path_changes): 165 flags were asked before an app's first frame, each by a question to the file system of its
+ * own -- one in five of all the start's -- about a folder that is empty on nearly every phone. One put there by another
+ * process counts a tenth of a second later at most; by this one, at once, as the tests need.
+ */
+#define FLAGS_LISTED 48
+/* (A second on QNX, whose file system takes 1 to 9 ms to list a folder.) */
+#if defined(__QNXNTO__)
+#define FLAGS_KEPT_NS 1000000000ull
+#else
+#define FLAGS_KEPT_NS 100000000ull
+#endif
+static struct {
+    struct { char name[96]; bool is_dir; } one[FLAGS_LISTED];
+    int n;
+    bool whole;                        /* every name of it is in the list */
+    u32 changes;
+    u64 at_ns;                         /* 0: not listed yet */
+} g_flags_list;
+
+static MG_HOSTCB void flags_list_one(const char *name, bool is_dir, void *user)
+{
+    (void)user;
+    if (g_flags_list.n == FLAGS_LISTED || strlen(name) >= sizeof(g_flags_list.one[0].name)) {
+        g_flags_list.whole = false;
+        return;
+    }
+    mg_strlcpy(g_flags_list.one[g_flags_list.n].name, name, sizeof(g_flags_list.one[0].name));
+    g_flags_list.one[g_flags_list.n++].is_dir = is_dir;
+}
+
+/* The list as it is to be now, the folder made the first time (g_flags_lock held); false where it cannot be told whole. */
+static bool flags_listed(void)
+{
+    const u64 now = mg_time_monotonic_ns();
+    const u32 changes = mg_path_changes();
+    char path[700];
+    int err = 0;
+    snprintf(path, sizeof(path), "%s/flags", g_data_dir);
+    if (strcmp(g_flags_made_for, path)) {
+        mg_path_mkdirs(path);
+        mg_strlcpy(g_flags_made_for, path, sizeof(g_flags_made_for));
+        g_flags_list.at_ns = 0;
+    }
+    if (g_flags_list.at_ns && changes == g_flags_list.changes && now - g_flags_list.at_ns < FLAGS_KEPT_NS) return g_flags_list.whole;
+    g_flags_list.n = 0;
+    g_flags_list.whole = true;
+    g_flags_list.changes = changes;
+    g_flags_list.at_ns = now ? now : 1;
+    if (!mg_path_list(path, flags_list_one, NULL, &err) && err != MG_E_NOENT) g_flags_list.whole = false;
+    return g_flags_list.whole;
+}
+
+/* (As Windows tells names apart: without regard to the case of A to Z.) */
+static bool same_flag(const char *a, const char *b)
+{
+    for (; *a && *b; a++, b++) {
+        const char x = *a >= 'A' && *a <= 'Z' ? (char)(*a + 32) : *a, y = *b >= 'A' && *b <= 'Z' ? (char)(*b + 32) : *b;
+        if (x != y) return false;
+    }
+    return *a == *b;
+}
+
 bool mg_flag(const char *name)
 {
     char path[700];
     mg_stat st;
-    bool on;
+    bool on = false, told;
+    int i;
     if (!g_data_dir[0]) return false;
-    snprintf(path, sizeof(path), "%s/flags", g_data_dir);
     mg_lock_acquire(&g_flags_lock);
-    if (strcmp(g_flags_made_for, path)) {
-        mg_path_mkdirs(path);
-        mg_strlcpy(g_flags_made_for, path, sizeof(g_flags_made_for));
-    }
+    told = flags_listed();
+    for (i = 0; told && i < g_flags_list.n && !on; i++) on = same_flag(g_flags_list.one[i].name, name);
     mg_lock_release(&g_flags_lock);
-    snprintf(path, sizeof(path), "%s/flags/%s", g_data_dir, name);
-    on = mg_path_stat(path, &st, NULL);
+    if (!told) {
+        snprintf(path, sizeof(path), "%s/flags/%s", g_data_dir, name);
+        on = mg_path_stat(path, &st, NULL);
+    }
     if (on) mg_warn("flag: %s is on (a file of that name is in the data folder's flags)", name);
     return on;
 }
@@ -151,13 +217,27 @@ static MG_HOSTCB void flags_each_one(const char *name, bool is_dir, void *user)
 /* Flags whose names carry what they are about (trace-calls-<class name prefix>): every one that starts with `prefix`. */
 void mg_flags_each(const char *prefix, void (*fn)(const char *rest, void *user), void *user)
 {
-    char path[700];
+    char path[700], (*names)[96] = NULL;
     struct flags_each e;
-    int err = 0;
+    int err = 0, i, n = 0;
+    bool told;
     if (!g_data_dir[0]) return;
     e.prefix = prefix;
     e.fn = fn;
     e.user = user;
+    mg_lock_acquire(&g_flags_lock);
+    told = flags_listed();
+    if (told && g_flags_list.n) {
+        names = (char (*)[96])mg_alloc((size_t)g_flags_list.n * sizeof(*names));
+        for (i = 0; i < g_flags_list.n; i++)
+            if (!g_flags_list.one[i].is_dir) mg_strlcpy(names[n++], g_flags_list.one[i].name, sizeof(*names));
+    }
+    mg_lock_release(&g_flags_lock);
+    if (told) {
+        for (i = 0; i < n; i++) flags_each_one(names[i], false, &e);
+        free(names);
+        return;
+    }
     snprintf(path, sizeof(path), "%s/flags", g_data_dir);
     mg_path_list(path, flags_each_one, &e, &err);
 }
@@ -205,7 +285,7 @@ static void mem_told_flag(const char *rest, void *user)
     if (mb > 0 && mb <= 65536) *(u64 *)user = (u64)mb << 20;
 }
 
-u64 mg_mem_told(void)
+static u64 told_by_flag(void)
 {
     static volatile i32 asked, known;
     static u64 told;
@@ -220,11 +300,28 @@ u64 mg_mem_told(void)
             while (!known) mg_sleep_ns(100000ull);
         }
     }
+    return told;
+}
+
+u64 mg_mem_told(void)
+{
+    const u64 told = told_by_flag();
     if (told) return told;
     {
+#if defined(__APPLE__)
+        /* (iOS has no number for a process: its limit goes with what is free. The machine's memory, then, as Android says it.) */
+        const u64 limit = 0, physical = mg_mem_physical();
+#else
         const u64 limit = mg_mem_limit(), physical = mg_mem_physical();
+#endif
         return physical && (!limit || limit > physical) ? physical : limit;
     }
+}
+
+u64 mg_mem_told_free(u64 total)
+{
+    const u64 used = mg_mem_usage(), left = total > used ? total - used : 0, room = told_by_flag() ? ~(u64)0 : mg_mem_room();
+    return left < room ? left : room;
 }
 
 const char *megler_package_dir(void) { return g_package_dir; }
@@ -310,10 +407,15 @@ bool megler_init(const megler_config *config)
     /* (Where a file still open is put as it is deleted: the app's data's disk, and the shared storage's, mg_path_remove.) */
     mg_path_add_trash(g_data_dir);
     if (g_storage_dir[0]) mg_path_add_trash(g_storage_dir);
+    /* (And what lies in them asked about from there: the flag whole-paths leaves that out, to compare.) */
+    if (!mg_flag("whole-paths")) {
+        mg_path_add_root(g_data_dir);
+        if (g_storage_dir[0]) mg_path_add_root(g_storage_dir);
+    }
     if (!mg_core_init()) return false;
     /* ART's boot image's addresses, held before anything else takes them (mg_mmap_hold_for_art; its base, --base in
      * tools/android9-art-image.sh). */
-    if (mg_artvm_presumed() && !mg_flag("art-no-image")) mg_mmap_hold_for_art((void *)(uintptr_t)0x50000000u);
+    if (mg_artvm_presumed() && !mg_flag("art-no-image")) mg_mmap_hold_for_art((void *)(uintptr_t)MG_ART_IMAGE_AT);
     /*
      * The flag mesa-probe: what the graphics kernel's driver lets Mesa's D3DKMT core do, step by step, on a thread of its
      * own from the start (host/mg_kmt_probe.c): a GPU that Mesa was never tried on (the Lumia 950 XL's Adreno 430), and
@@ -352,6 +454,9 @@ bool megler_file_by_handle(const char *path, megler_handle_opener open, void *us
 const char *megler_version(void) { return "0.1"; }
 void megler_free(void *p) { free(p); }
 
+/* (The app's own malloc comes to the reserve the same way: mg_libc_mem.c, no_room.) */
+bool megler_spare_addresses(void) { return mg_host_reserve_free_for(1u << 20, "an allocation of the shell's own that found no room"); }
+
 bool megler_run(const megler_run_config *config) { return mg_run_start(config); }
 bool megler_running(void) { return mg_run_active(); }
 const char *megler_last_error(void) { return mg_run_last_error(); }
@@ -367,7 +472,11 @@ void megler_mouse(int what, float x, float y, float amount) { mg_run_mouse(what,
 void megler_input_device(int id, int kind, bool present, const char *name, int vendor, int product) { mg_run_input_device(id, kind, present, name, vendor, product); }
 void megler_device_key(int device_id, int android_keycode, bool down, int meta_state) { mg_run_device_key(device_id, android_keycode, down, meta_state); }
 void megler_gamepad_axes(int device_id, const float *axes) { mg_run_gamepad_axes(device_id, axes); }
-int megler_back(unsigned quiet_ms, unsigned max_ms) { return mg_run_back(quiet_ms, max_ms); }
+int megler_back(unsigned quiet_ms, unsigned max_ms) { return mg_run_back(quiet_ms, max_ms, 0, NULL, NULL); }
+int megler_back_answered(unsigned quiet_ms, unsigned max_ms, unsigned by_ms, void (*answered)(int verdict, void *user), void *user)
+{
+    return mg_run_back(quiet_ms, max_ms, by_ms, answered, user);
+}
 /* Text entry is the Java driver's alone: its framework has the text fields. For any other app these do nothing. */
 void megler_text_commit(const char *utf8) { mg_java_text(utf8); }
 void megler_text_key(int key) { mg_java_text_key(key); }
@@ -375,6 +484,7 @@ void megler_keyboard_closed(void) { mg_java_keyboard_closed(); }
 void megler_keyboard_height(int pixels) { mg_java_keyboard_height(pixels); }
 void megler_set_insets(int left, int top, int right, int bottom) { mg_java_set_insets(left, top, right, bottom); }
 void megler_redraw(void) { mg_java_redraw(); }
+bool megler_between_frames(void (MEGLER_CB *fn)(void *user), void *user) { return mg_java_gfx_between(fn, user); }
 void megler_set_surface(int width, int height, int density_dpi, int rotation) { mg_run_set_surface(width, height, density_dpi, rotation); }
 void megler_set_paused(bool paused) { mg_run_set_paused(paused); }
 
@@ -416,6 +526,11 @@ void megler_compile_ahead_only(megler_compiled_fn done, void *user)
     mg_info("art: this process compiles the app's code ahead of time and runs nothing of the app (the shell's request)");
 }
 
+static unsigned g_compile_left_out;
+void megler_compile_leaves_out(unsigned what) { g_compile_left_out = what; }
+bool mg_compile_shared(void) { return !(g_compile_left_out & MEGLER_COMPILE_NOT_SHARED); }
+bool mg_compile_into_memory(void) { return !(g_compile_left_out & MEGLER_COMPILE_NOT_IN_MEMORY); }
+
 /* (The flag art-compile-only: so with no shell to tell -- a test's run of an app (tools/android9-art-app.sh): the process
    ends once the compile is over, with 0, or 1 where it failed.) */
 static volatile i32 g_compile_flag = -1;
@@ -443,6 +558,7 @@ void mg_compile_only_done(int result, const char *said)
 int megler_compile_progress(void) { return mg_aot_progress(); }
 void megler_compile_left(void) { mg_artvm_compile_left(); }
 bool megler_restart_asked(void) { return mg_run_restart_wanted(); }
+bool megler_notification_answer(const char *key, int what, const char *reply) { return mg_java_notified(key, what, reply); }
 void megler_sms_received(const char *from, const char *body, int64_t time_ms) { mg_java_phone_sms(from, body, time_ms); }
 void megler_call_logged(const char *number, int64_t time_ms, int type, int duration_s) { mg_java_phone_call(number, time_ms, type, duration_s); }
 void megler_pick_done(unsigned id, int status, int count, const char *const *names) { mg_java_picked(id, status, count, names); }
@@ -511,6 +627,11 @@ void megler_set_theme(uint32_t accent_argb, bool night)
     mg_info("phone: the accent colour is #%06X, the theme %s", (unsigned)(accent_argb & 0xFFFFFF), night ? "dark" : "light");
 }
 
+void megler_set_radio_version(const char *version)
+{
+    mg_java_set_radio_version(version);
+}
+
 /*
  * The battery is the core's mg_battery (run/mg_run.h), which has all that Android's intent says; the shell's has what a
  * phone with Windows can say, and the rest is made up here, plausibly: a lithium cell's voltage runs from about 3.4 V
@@ -557,6 +678,8 @@ void megler_set_network(const megler_network *now)
                  n.roaming ? ", roaming" : "", now ? "" : " (as before the shell said one)");
 }
 
+void megler_set_push_elsewhere(bool on) { mg_net_push_elsewhere(on); }
+
 void megler_set_audio_output(int type, const char *name)
 {
     static const struct {
@@ -598,6 +721,11 @@ void megler_set_media_volume(float level, bool muted, bool settable)
                 now.settable ? "may be set" : "not to be set");
 }
 
+/* What a lithium cell's label has as its voltage: milliwatt-hours become the milliampere-hours that are printed beside it. */
+#define CELL_MV 3800
+
+static int uah_of(int mwh) { return mwh > 0 && mwh < 8000000 ? (int)((i64)mwh * 1000000 / CELL_MV) : 0; }
+
 void megler_set_battery(const megler_battery *now)
 {
     mg_battery b;
@@ -615,5 +743,13 @@ void megler_set_battery(const megler_battery *now)
     b.voltage_mv = now->voltage_mv > 0 ? now->voltage_mv : 3400 + 8 * b.level;
     b.temperature = now->temperature == INT_MIN ? 250 : now->temperature;
     mg_strlcpy(b.technology, "Li-ion", sizeof(b.technology));
+    b.has_current = now->present && now->rate_known && now->rate_mw > -1000000 && now->rate_mw < 1000000;
+    if (b.has_current) b.current_ua = (int)((i64)now->rate_mw * 1000000 / b.voltage_mv);
+    if (now->present) {
+        b.charge_uah = uah_of(now->remaining_mwh);
+        b.full_uah = uah_of(now->full_mwh);
+        b.design_uah = uah_of(now->design_mwh);
+        if (b.charge_uah) b.energy_mwh = now->remaining_mwh;
+    }
     mg_battery_set(&b);
 }

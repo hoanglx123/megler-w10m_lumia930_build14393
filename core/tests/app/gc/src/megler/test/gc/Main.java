@@ -225,6 +225,54 @@ public class Main extends Activity {
             detail = good.get() + " rounds right, " + bad.get() + " wrong";
             return bad.get() == 0 && good.get() == 48;
         });
+        step("many-threads", () -> {
+            /* More threads than there was room for in what a collection goes by (1024 up to 0.1.0.1046, and then nothing was collected any more): it collects all the same. */
+            if (!android.os.Process.is64Bit()) { detail = "a 32-bit process has no addresses for them"; return true; }
+            final int n = 1200;
+            final java.util.concurrent.CountDownLatch ready = new java.util.concurrent.CountDownLatch(n), go = new java.util.concurrent.CountDownLatch(1);
+            final ArrayList<Thread> all = new ArrayList<>();
+            int cleared = 0;
+            try {
+                for (int i = 0; i < n; i++) {
+                    Thread t = new Thread(null, () -> {
+                        ready.countDown();
+                        try { go.await(); } catch (InterruptedException e) {}
+                    }, "gc-many-" + i, 64 << 10);
+                    t.start();
+                    all.add(t);
+                }
+                final boolean there = ready.await(60, java.util.concurrent.TimeUnit.SECONDS);
+                ArrayList<WeakReference<Object>> refs = weakOnes(new ReferenceQueue<>());
+                collect();
+                for (WeakReference<Object> r : refs) if (r.get() == null) cleared++;
+                detail = all.size() + " threads there " + there + ", cleared " + cleared;
+                return there && cleared >= 90;
+            } finally {
+                go.countDown();
+                for (Thread t : all) t.join();
+            }
+        });
+        step("kept", () -> {
+            /* Natives given a string that answer with one, on four threads, while the core is given thousands of slots more to keep objects in: by the test, at this line. */
+            Log.i(T, "kept begins");
+            final java.lang.reflect.Method get = Class.forName("megler.Native").getMethod("systemProperty", String.class);
+            final String id = (String) get.invoke(null, "ro.build.version.release");
+            final AtomicInteger bad = new AtomicInteger();
+            Thread[] threads = new Thread[4];
+            for (int t = 0; t < threads.length; t++) {
+                threads[t] = new Thread(() -> {
+                    try {
+                        for (int k = 0; k < 4000; k++) if (!id.equals(get.invoke(null, "ro.build.version.release"))) bad.incrementAndGet();
+                    } catch (ReflectiveOperationException e) {
+                        bad.incrementAndGet();
+                    }
+                }, "gc-kept-" + t);
+                threads[t].start();
+            }
+            for (Thread t : threads) t.join();
+            detail = id + ", " + bad.get() + " wrong";
+            return bad.get() == 0 && !id.isEmpty();
+        });
         step("pressure", () -> {
             /*
              * Bitmaps nobody keeps and nobody collects by hand: 512 of 8 MB, 4 GB of pixels, more addresses than a 32-bit
@@ -261,8 +309,9 @@ public class Main extends Activity {
         step("lowered", () -> {
             /*
              * The addresses are few, says the test at this line (mg_artvm_heap_low), and then out (mg_artvm_heap_out): under ART
-             * the heap's growth limit goes down to twice what the heap holds, 128 MB at the least and then 96, and what was kept
-             * past it is the system's (core/src/artvm/mg_artvm.c, heap_lower).
+             * the heap's growth limit goes down to twice what the heap holds, 128 MB at the least and then 96, and at last to
+             * 24 MB more than it holds, 64 at the least, and what was kept past it is the system's (core/src/artvm/mg_artvm.c,
+             * heap_lower).
              * The heap is the same under it: what was there is as it was, it fills up to the new limit and no further, and once
              * that is let go of there is room again. Four threads allocate while the limit goes down.
              */
@@ -286,8 +335,10 @@ public class Main extends Activity {
                 }, "gc-busy-" + t);
                 busy[t].start();
             }
+            collect();        // (what the steps before left would have it hold more than it does)
             Log.i(T, "lowered ready");
-            for (int i = 0; i < 200 && r.maxMemory() > 96L << 20; i++) Thread.sleep(50);
+            // (It is looked at every five seconds, and left for the next look where the heap has just grown to half its limit: two looks in a row met it so, once, with the computer busy.)
+            for (int i = 0; i < 600 && r.maxMemory() > 64L << 20; i++) Thread.sleep(50);
             long now = r.maxMemory();
             over[0] = true;
             for (Thread t : busy) t.join();

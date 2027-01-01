@@ -12,8 +12,20 @@ extern "C" {
 /* Also bump on incompatible megler_run_config changes in the translated core.
  * ABI 15 includes the volume and clipboard callbacks, 16 the hand-over of an installer session's folder
  * (megler_system_host.install_folder), 17 the drawing of a part of a picture and of a layer with a paint
- * (megler_gfx_host.image_decode_part, save_layer_paint) and a paint's colour matrix (megler_gfx_paint.filter_matrix). */
-#define MEGLER_ARM64_LAUNCH_ABI 17
+ * (megler_gfx_host.image_decode_part, save_layer_paint) and a paint's colour matrix (megler_gfx_paint.filter_matrix),
+ * 18 the characters no font has (megler_gfx_host.text_missing), 19 the notifications (megler_notification_host),
+ * 20 a decoded picture copied for another Direct3D device (megler_codec_host.copy_picture), 21 the phone's vibration
+ * (megler_system_host.vibrate), 22 where the apps' compiled code and what the loader found of their libraries is
+ * kept (megler_run_config.code_dir, ld_records_dir), 23 the encoders of pictures (megler_codec_host.encode_limits to
+ * encode_bits), 24 an app's own pictures shown as a decoder's (megler_codec_host.put_planes; none in a translated app),
+ * 25 the mouse pointer's shape (megler_system_host.pointer), whether an app may hear its Wi-Fi's name
+ * (megler_wifi_host.connection's `located`) and the output's rest while nothing plays (megler_audio_host.rest),
+ * 26 photos taken in an app (megler_camera_host.photo_sizes, photo, megler_camera_caps.flash), PDF files
+ * (megler_gfx_host.pdf_open to pdf_close), and files saved, shared and opened with the phone's own apps, a vibration's
+ * strength, the browser's tabs, the way to the back and the wallpaper (megler_system_host.open_saved to add_event),
+ * 27 a WebView's own window and canvases that go on (megler_gfx_host's last functions), how the app had ended when it
+ * last ran (megler_run_config.ended_unseen), and a sound kept among the phone's tones (megler_system_host.save_tone). */
+#define MEGLER_ARM64_LAUNCH_ABI 27
 
 /* Export the launch entry point under its ABI so stale runtime DLLs are rejected before launch. */
 #define MEGLER_ARM64_EXECUTE_FOR_ABI_(abi) megler_arm64_execute_v##abi

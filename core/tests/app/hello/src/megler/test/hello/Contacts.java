@@ -83,6 +83,17 @@ final class Contacts {
             while (q.moveToNext()) if ("John Smith".equals(q.getString(0))) phoneLookup++;
         }
 
+        // The same number of theirs a second time, as another account's would be: both rows, and one where the app asks for no doubles.
+        ContentValues again = new ContentValues();
+        again.put(ContactsContract.Data.RAW_CONTACT_ID, raw);
+        again.put(ContactsContract.Data.MIMETYPE, CommonDataKinds.Phone.CONTENT_ITEM_TYPE);
+        again.put(CommonDataKinds.Phone.NUMBER, "+1 555 123-4567");
+        again.put(CommonDataKinds.Phone.TYPE, CommonDataKinds.Phone.TYPE_WORK);
+        Uri second = r.insert(ContactsContract.Data.CONTENT_URI, again);
+        String numbers = numbersOf(r, CommonDataKinds.Phone.CONTENT_URI) + ","
+            + numbersOf(r, CommonDataKinds.Phone.CONTENT_URI.buildUpon().appendQueryParameter(ContactsContract.REMOVE_DUPLICATE_ENTRIES, "true").build());
+        r.delete(second, null, null);
+
         // Dirty: the app's batch changed it; the sync adapter's update clears the mark.
         int dirty = dirtyOf(r, rawUri, raw);
         Uri asAdapter = rawUri.buildUpon().appendQueryParameter(ContactsContract.CALLER_IS_SYNCADAPTER, "true").build();
@@ -103,6 +114,17 @@ final class Contacts {
         ContactsContract.SyncState.set(client, account, state);
         boolean kept = Arrays.equals(state, ContactsContract.SyncState.get(client, account));
 
+        // A photo of the contact's, read as a file of its own and as a stream.
+        ContentValues photo = new ContentValues();
+        photo.put(ContactsContract.Data.RAW_CONTACT_ID, raw);
+        photo.put(ContactsContract.Data.MIMETYPE, CommonDataKinds.Photo.CONTENT_ITEM_TYPE);
+        photo.put(CommonDataKinds.Photo.PHOTO, new byte[] { 9, 8, 7, 6 });
+        r.insert(ContactsContract.Data.CONTENT_URI, photo);
+        Uri photoUri = Uri.withAppendedPath(ContentUris.withAppendedId(ContactsContract.Contacts.CONTENT_URI, contact), ContactsContract.Contacts.Photo.CONTENT_DIRECTORY);
+        int asFile, asStream;
+        try (android.os.ParcelFileDescriptor f = r.openFileDescriptor(photoUri, "r")) { asFile = (int) f.getStatSize(); }
+        try (java.io.InputStream in = r.openInputStream(photoUri)) { asStream = in.read(new byte[100]); }
+
         // The label Android gives a mobile phone.
         CharSequence label = CommonDataKinds.Phone.getTypeLabel(c.getResources(), CommonDataKinds.Phone.TYPE_MOBILE, null);
 
@@ -118,7 +140,11 @@ final class Contacts {
         client.release();
         return "client=true batch=" + inserted + " name=" + name + " alt=" + alt + " phone=" + phone + " lookup=" + lookedUp + " phonelookup=" + phoneLookup
             + " dirty=" + dirty + " synced=" + synced + " entity=" + sub + " syncstate=" + kept + " label=" + label + " deleted=" + deleted
-            + " contacts=" + contacts + " left=" + left;
+            + " contacts=" + contacts + " left=" + left + " photo=" + asFile + "," + asStream + " numbers=" + numbers;
+    }
+
+    private static int numbersOf(ContentResolver r, Uri uri) {
+        try (Cursor q = r.query(uri, new String[] { CommonDataKinds.Phone.NUMBER }, null, null, null)) { return q.getCount(); }
     }
 
     private static int dirtyOf(ContentResolver r, Uri rawUri, long raw) {

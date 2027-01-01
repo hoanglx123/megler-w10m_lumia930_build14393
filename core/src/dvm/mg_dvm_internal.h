@@ -477,6 +477,7 @@ struct mg_dvm_thread {
     mg_dvm_reg *sp;
     mg_dvm_frame *top;
     mg_jobj *pending;                  /* the exception being thrown */
+    mg_jobj *leave_with;               /* what another thread has it leave its wait with (mg_dvm_leave_wait) */
     mg_jobj *traced;                   /* the last exception the flag trace-exceptions said (find_handler) */
     u32 id;
     int depth;                         /* frames */
@@ -550,6 +551,7 @@ struct mg_dvm_thread {
     volatile u64 monitor_wait_ns;
     /* The object whose wait() it is in (mg_dvm_monitor_wait), for a report of the main thread standing in one (mg_dvm_stuck_say). */
     mg_jobj *volatile waiting_on;
+    volatile bool waiting_timed;       /* (with an end to it: Thread.State's TIMED_WAITING) */
     volatile i32 wait_sync;            /* exchanged between setting and reading `waiting_on` and `interrupted`: see mg_dvm_monitor_wait */
     /*
      * 1 while a thread of native code's own waits in a wait of the app's (mg_gwait_as: its pthread conditions, mutexes,
@@ -956,7 +958,7 @@ void mg_dvm_stacks_trace_start(void);
 void mg_dvm_stacks_say(void);
 /* The main thread standing in a wait for `seconds`: its stack said, with what it waits on, and those of the threads that wait
    to enter a monitor (mg_dvm_object.c); true when said. False when the wait is its looper's, for its next message: then
-   `idle_on` is the queue it waits on. From the main thread's sampler (mg_java.c, hot_main), never from the main thread. */
+   `idle_on` is the queue it waits on; and when it is in no wait any more. From the main thread's sampler (mg_java.c, hot_main), never from the main thread. */
 bool mg_dvm_stuck_say(mg_dvm_thread *main_thread, double seconds, const void **idle_on);
 /* The Java name of the runtime's thread whose host thread id is `id` (mg_dvm_thread.id), into out; false when none is known. */
 bool mg_dvm_thread_name_of(u32 id, char *out, size_t cap);
@@ -974,6 +976,8 @@ bool mg_dvm_thread_name_of_host(const mg_thread *h, char *out, size_t cap, u32 *
 bool mg_dvm_waits_for(mg_dvm_thread *waiter, u32 holder);
 /* A thread as a report names it: its java.lang.Thread's name in quotes (ASCII; another character a ?), or "thread N". */
 void mg_dvm_thread_label(const mg_dvm_thread *t, char *out, size_t n);
+/* The name of its java.lang.Thread alone, empty for none (the caller holds the VM lock, or the thread is its own). */
+void mg_dvm_thread_name(const mg_dvm_thread *t, char *out, size_t cap);
 void mg_dvm_call_trace_add(const char *prefix);
 void mg_dvm_call_trace_within_add(const char *prefix);
 /* mg_dvm_class.c: whether a framework method is one of the signatures alone of megler-stubs.txt (mg_dvm_stubs_load). */
@@ -1321,6 +1325,19 @@ void mg_dvm_monitor_enter(mg_jobj *o);
 /* False when the calling thread does not hold it. */
 bool mg_dvm_monitor_exit(mg_jobj *o);
 bool mg_dvm_monitor_wait(mg_jobj *o, i64 ms);
+/*
+ * A wait left from outside (megler.Native.mayLeave and leaveWait, for megler.Processes): between mg_dvm_may_leave(true) and (false) on one thread another has the wait it is in, Java's
+ * wait or sleep, end with an exception of its own; false: it is in none now.
+ */
+void mg_dvm_may_leave(bool on);
+bool mg_dvm_leave_wait(mg_jobj *e);
+/* The thread was interrupted, or is to leave: what its wait throws (Object.wait, Thread.sleep). */
+void mg_dvm_wait_cut(mg_dvm_thread *t);
+/*
+ * The calling thread waits in native code for its message queue `on` (android.os.MessageQueue.nativePollOnce), noted as a wait() on
+ * it is, for the lines that say where the main thread waits; NULL: no longer.
+ */
+void mg_dvm_wait_noted(mg_jobj *on);
 bool mg_dvm_monitor_notify(mg_jobj *o, bool all);
 void mg_dvm_monitor_interrupt(mg_dvm_thread *t);
 

@@ -8,6 +8,8 @@ public final class AccessibilityManager {
     public interface TouchExplorationStateChangeListener { void onTouchExplorationStateChanged(boolean enabled); }
     public interface AccessibilityServicesStateChangeListener { void onAccessibilityServicesStateChanged(AccessibilityManager m); }
     public static final int FLAG_CONTENT_ICONS = 1, FLAG_CONTENT_TEXT = 2, FLAG_CONTENT_CONTROLS = 4;
+    /* Android's, hidden, whether text is to be drawn with more contrast: a setting nobody has here. Solar2D's games (Corona) ask by reflection before each text they draw. */
+    public final boolean isHighTextContrastEnabled() { return false; }
     public boolean isEnabled() { return false; } public boolean isTouchExplorationEnabled() { return false; }
     public java.util.List<android.accessibilityservice.AccessibilityServiceInfo> getEnabledAccessibilityServiceList(int feedback) { return new java.util.ArrayList<>(); }
     public java.util.List<android.accessibilityservice.AccessibilityServiceInfo> getInstalledAccessibilityServiceList() { return new java.util.ArrayList<>(); }
@@ -45,8 +47,11 @@ public final class AccessibilityManager {
     public static final int STATE_FLAG_TRACE_A11Y_INTERACTION_CONNECTION_CB_ENABLED = 512;
     public static final int STATE_FLAG_TRACE_A11Y_INTERACTION_CONNECTION_ENABLED = 256;
     public static final int STATE_FLAG_TRACE_A11Y_SERVICE_ENABLED = 2048;
-    public static android.view.accessibility.AccessibilityManager getInstance(android.content.Context p0) {
-        return (android.view.accessibility.AccessibilityManager) p0.getSystemService(android.content.Context.ACCESSIBILITY_SERVICE);
+    private static AccessibilityManager sInstance;
+    /* (One for all: the platform's own views ask it at each scroll and each selection.) */
+    public static AccessibilityManager getInstance(android.content.Context c) {
+        if (sInstance == null) sInstance = (AccessibilityManager) c.getSystemService(android.content.Context.ACCESSIBILITY_SERVICE);
+        return sInstance;
     }
     public static boolean isAccessibilityButtonSupported() { return false; }
     public void addAccessibilityRequestPreparer(android.view.accessibility.AccessibilityRequestPreparer p0) {}

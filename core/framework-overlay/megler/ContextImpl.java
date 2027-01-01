@@ -28,7 +28,8 @@ public final class ContextImpl extends Context {
     private static ContextImpl sApp;
     private static Context sApplication;
     private static final HashMap<String, Object> sServices = new HashMap<>();
-    private static final HashMap<String, SharedPreferences> sPrefs = new HashMap<>();
+    /* By name, for this storage and for the device-protected one (getSharedPreferences). */
+    private static final HashMap<String, SharedPreferences> sPrefs = new HashMap<>(), sDevicePrefs = new HashMap<>();
     private static AssetManager sAssets;
     private static Resources sResources;
     private final Resources mResources;
@@ -65,6 +66,7 @@ public final class ContextImpl extends Context {
     public static android.app.LoadedApk packageInfoOf(Context c) {
         for (int i = 0; c != null && i < 16; i++) {
             if (c instanceof ContextImpl) return ((ContextImpl) c).mPackageInfo;
+            if (Processes.packageInfoOf(c) != null) return Processes.packageInfoOf(c);
             if (!(c instanceof ContextWrapper)) return null;
             c = ((ContextWrapper) c).getBaseContext();
         }
@@ -75,7 +77,7 @@ public final class ContextImpl extends Context {
     final Context getOuterContext() { return mOuterContext; }
     public static synchronized ContextImpl app() {
         if (sApp == null) {
-            if (sAssets == null) sAssets = new AssetManager();
+            if (sAssets == null) sAssets = AssetManager.meglerForApp();
             if (sResources == null) sResources = new Resources(sAssets);
             sApp = new ContextImpl(sResources);
         }
@@ -106,7 +108,17 @@ public final class ContextImpl extends Context {
     @Override public PackageManager getPackageManager() { return PackageManager.self(); }
     @Override public ContentResolver getContentResolver() { return ContentResolver.self(); }
     @Override public Looper getMainLooper() { return Looper.getMainLooper(); }
-    @Override public Context getApplicationContext() { return sApplication != null ? sApplication : this; }
+    /*
+     * The Application, once it has its base context; this context before. (Android has null there until the Application is
+     * attached, and its callers keep to the context they have then.) The Application as it was made, which answers nothing yet,
+     * ended Yandex Browser at its start: before super.attachBaseContext it asks Google's library of feature modules what is
+     * installed, and that takes the application's context for its PackageManager ("ContextWrapper with no base context").
+     */
+    @Override public Context getApplicationContext() {
+        Context a = AppRunner.application();
+        if (a == null) a = sApplication;
+        return a == null || a instanceof android.content.ContextWrapper && !((android.content.ContextWrapper) a).meglerAttached() ? this : a;
+    }
     /* As Android's ContextImpl.setTheme (initializeTheme): a theme already made takes the new style on top -- the same
        object, which whoever asked for it before still holds. A new one made in its stead left them the old theme:
        YouTube in its dark theme drew its titles and buttons in the light theme's text colour on its dark pages. */
@@ -138,9 +150,13 @@ public final class ContextImpl extends Context {
     @Override public File getCacheDir() { return dir("cache"); }
     @Override public File getDataDir() {
         File f = mDeviceProtected ? new File(Native.dataDir(), "device_protected") : new File(Native.dataDir());
-        if (mDeviceProtected) f.mkdirs();
+        if (mDeviceProtected && !sDeviceFolderMade) {
+            f.mkdirs();
+            sDeviceFolderMade = true;
+        }
         return f;
     }
+    private static volatile boolean sDeviceFolderMade;
     @Override public boolean isDeviceProtectedStorage() { return mDeviceProtected; }
     @Override public boolean isCredentialProtectedStorage() { return !mDeviceProtected; }
     @Override public Context createDeviceProtectedStorageContext() {
@@ -166,25 +182,20 @@ public final class ContextImpl extends Context {
         f.mkdirs();
         return f;
     }
+    /* (Preferences that are there are found by their name, as Android finds their path in mSharedPrefsPaths: their folder was asked about each time, a tenth to seven tenths of a
+       millisecond on a phone, and there are apps that ask for them at every value they read.) */
     @Override public SharedPreferences getSharedPreferences(String name, int mode) {
         if (name == null) name = "null";
-        return getSharedPreferences(getSharedPreferencesPath(name), mode);
+        return android.content.MeglerSharedPreferences.named(mDeviceProtected ? sDevicePrefs : sPrefs, this, name);
+    }
+    /* Deleted, or moved from here to another storage: the file, and what is known of it. */
+    @Override public void meglerForgetPreferences(String name) {
+        final HashMap<String, SharedPreferences> known = mDeviceProtected ? sDevicePrefs : sPrefs;
+        synchronized (known) { known.remove(name); }
     }
     /* The preferences of a file, as Android's ContextImpl gives them: one object a file, whichever way it is asked for (by name
        or by file). Some 7 apps' logs of 2026-11-23 (YouTube ReVanced, Aurora Store, Yandex Maps) asked by file and had null. */
-    @Override public SharedPreferences getSharedPreferences(File file, int mode) {
-        synchronized (sPrefs) {
-            String key = file.getAbsolutePath();
-            SharedPreferences p = sPrefs.get(key);
-            if (p == null) {
-                File parent = file.getParentFile();
-                if (parent != null) parent.mkdirs();
-                p = new android.content.MeglerSharedPreferences(file);
-                sPrefs.put(key, p);
-            }
-            return p;
-        }
-    }
+    @Override public SharedPreferences getSharedPreferences(File file, int mode) { return android.content.MeglerSharedPreferences.of(file); }
     @Override public File getSharedPreferencesPath(String name) { return new File(dir("shared_prefs"), name + ".xml"); }
     /* The app's attribution source, as Android's ContextImpl has one (never null): the app's uid and process, its package and
        this context's attribution tag. Chrome, Play Store and Google's libraries in 47 other apps' logs asked for it as they
@@ -196,7 +207,14 @@ public final class ContextImpl extends Context {
         return new AttributionSource.Builder(android.os.Process.myUid()).setPid(android.os.Process.myPid())
                 .setPackageName(c.getOpPackageName()).setAttributionTag(c.getAttributionTag()).build();
     }
-    @Override public void startActivity(Intent i) { AppRunner.startActivity(this, i, -1, null); }
+    @Override public void startActivity(Intent i) { startActivity(i, null); }
+    /* (Through the process's Instrumentation, as Android's ContextImpl: android.app.Instrumentation.execStartActivity.) */
+    @Override public void startActivity(Intent i, android.os.Bundle options) {
+        android.app.ActivityThread.meglerInstrumentation().execStartActivity(this, null, null, (android.app.Activity) null, i, -1, options);
+    }
+    @Override public void startActivities(Intent[] i, android.os.Bundle options) {
+        android.app.ActivityThread.meglerInstrumentation().execStartActivities(this, null, null, (android.app.Activity) null, i, options);
+    }
     @Override public void sendBroadcast(Intent i) { Broadcasts.send(this, i); }
     @Override public Intent registerReceiver(BroadcastReceiver r, IntentFilter f) { return Broadcasts.register(this, r, f); }
     @Override public void unregisterReceiver(BroadcastReceiver r) { Broadcasts.unregister(r); }
@@ -222,12 +240,20 @@ public final class ContextImpl extends Context {
         return theirs != null ? theirs : Permissions.check(p);
     }
     @Override public Context createPackageContext(String pkg, int flags) throws PackageManager.NameNotFoundException {
-        if (pkg.equals(getPackageName()) || "android".equals(pkg)) return this;
+        if (pkg.equals(getPackageName()) || "android".equals(pkg)) {
+            if ((flags & CONTEXT_RESTRICTED) == 0) return this;
+            /* (One in which what its layouts name is not trusted: a text view there takes no font of theirs, a view no method of the activity for its clicks.) */
+            final ContextImpl made = new ContextImpl(getResources(), mDeviceProtected);
+            made.mRestricted = made.mInflaterOnSelf = true;
+            return withLoader(made);
+        }
         Context external = MicroG.context(pkg);
         if (external == null) external = Gsf.context(pkg);
         if (external != null) return external;
         throw new PackageManager.NameNotFoundException(pkg);
     }
+    private boolean mRestricted;
+    @Override public boolean isRestricted() { return mRestricted; }
     @Override public Context createConfigurationContext(Configuration c) {
         /* the override applies over this context's configuration, as on Android */
         Configuration base = new Configuration(getResources().getConfiguration());
@@ -344,7 +370,10 @@ public final class ContextImpl extends Context {
             { "android.app.usage.NetworkStatsManager", NETWORK_STATS_SERVICE }, { "android.view.inputmethod.InputMethodManager", INPUT_METHOD_SERVICE },
             { "android.os.storage.StorageManager", STORAGE_SERVICE }, { "android.net.wifi.aware.WifiAwareManager", WIFI_AWARE_SERVICE },
             { "android.net.wifi.rtt.WifiRttManager", WIFI_RTT_RANGING_SERVICE }, { "android.app.UiModeManager", UI_MODE_SERVICE },
-            { "android.app.StatsManager", "stats" },
+            { "android.app.StatsManager", "stats" }, { "android.app.appsearch.AppSearchManager", APP_SEARCH_SERVICE },
+            // (Asked what they can do by code that does not look for null: nothing. android.media.metrics.MediaMetricsManager is not
+            // among them on purpose: ExoPlayer looks for null, and would report every play to one that is there.)
+            { "android.hardware.SensorPrivacyManager", "sensor_privacy" }, { "android.security.FileIntegrityManager", "file_integrity" },
             // The platform's own managers, which only an app of the platform's own has (Android 9's framework after Megler's):
             // Android's Settings asks for them.
             { "android.net.NetworkPolicyManager", "netpolicy" },

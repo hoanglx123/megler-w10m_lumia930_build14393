@@ -1,6 +1,6 @@
 // Overlay of core/framework/src/megler/ResInflate.java (tools/build-framework.sh).
-// It differs in these places. The mask layer of a <ripple> is handed to the RippleDrawable before it is left out of the
-// layers that are drawn. And an <adaptive-icon> is an AdaptiveIconDrawable (its background, foreground and monochrome
+// It differs in these places. The mask of a <ripple> is one of its layers, by its id, as the RippleDrawable of this overlay
+// takes it, and its radius is read. And an <adaptive-icon> is an AdaptiveIconDrawable (its background, foreground and monochrome
 // layers), where it was a LayerDrawable of its layers: launchers ask an icon whether it is adaptive, and draw it masked.
 // And an <inset>'s insets may be fractions of the drawable's bounds ("10%"), as Android 8 and later read them
 // (InsetDrawable.getInset: the value's type first, then a fraction or a dimension); the original read every one with
@@ -25,8 +25,8 @@
 // Why. Android's commonest ripple is one with nothing in it but a mask -- item_background_material, which is
 // ?attr/selectableItemBackground and the selector of every ListView: <ripple><item android:id="@android:id/mask">...</item>
 // </ripple>. The mask is not drawn; it says where the ripple may show, which for these is the view's own rectangle. The
-// original's inflater leaves the mask layer out, rightly, but never tells the RippleDrawable it had one. With no mask and
-// no layers the drawable takes itself for an unbounded ripple (a borderless icon button's) and draws its highlight as a
+// original's inflater left the mask layer out and never told the RippleDrawable it had one. With no mask and
+// no layers the drawable took itself for an unbounded ripple (a borderless icon button's) and drew its highlight as a
 // disc of half its longer side round its middle: for a pressed row of a list, a grey disc as wide as the screen over the
 // rows above and below it.
 package megler;
@@ -58,6 +58,11 @@ public final class ResInflate {
     private static AttributeSet as(XmlPullParser p) { return android.util.Xml.asAttributeSet(p); }
 
     // =============================================================== colours
+    /*
+     * A colour's item: the colour, its alpha and, since Android 12, the lightness it is given (android:lStar, which Android 9's own resources have not). Material 3's surfaces under dynamic
+     * colours are such: a tone of the system's neutral colour, "system_neutral2_600 of lStar 94"; each was that middle grey itself up to 0.1.0.1046.
+     */
+    private static final int[] COLOR_ITEM = { android.R.attr.color, android.R.attr.alpha, 0x01010647 };
     public static ColorStateList colorStateList(Resources r, XmlPullParser p, Resources.Theme theme) {
         try {
             toStart(p);
@@ -75,9 +80,10 @@ public final class ResInflate {
             while ((t = p.next()) != XmlPullParser.END_DOCUMENT && (p.getDepth() >= depth || t != XmlPullParser.END_TAG)) {
                 if (t != XmlPullParser.START_TAG || p.getDepth() > depth || !"item".equals(p.getName())) continue;
                 AttributeSet set = as(p);
-                TypedArray a = attrs(r, theme, set, S.ColorStateListItem);
-                int color = a.getColor(S.ColorStateListItem_color, Color.MAGENTA);
-                float alpha = a.getFloat(S.ColorStateListItem_alpha, 1f);
+                TypedArray a = attrs(r, theme, set, COLOR_ITEM);
+                int color = a.getColor(0, Color.MAGENTA);
+                float alpha = a.getFloat(1, 1f);
+                color = ColorStateList.meglerOfLStar(color, a.getFloat(2, -1f));
                 a.recycle();
                 if (alpha != 1f) color = (color & 0xFFFFFF) | (Math.round(Math.min(255, Math.max(0, (color >>> 24) * alpha))) << 24);
                 states.add(stateSpec(set));
@@ -115,14 +121,20 @@ public final class ResInflate {
     /**
      * A PNG, JPEG or WebP resource: a BitmapDrawable, or a NinePatchDrawable when the PNG has a compiled nine-patch chunk, whatever the file is called (an app's
      * packer may have given it another name than .9.png). It is scaled to the screen's density as it is read, a nine-patch's parts with it.
+     * A GIF or WebP that moves: an AnimatedImageDrawable, which stands at its first frame till it is started, as since Android 9.
      */
     public static Drawable image(Resources r, byte[] data, String path, int density) {
+        final AnimatedPicture moving = AnimatedPicture.of(data, false);
+        if (moving != null)
+            return new android.graphics.drawable.AnimatedImageDrawable(moving, moving.width, moving.height, density == 0 ? 160 : density == 0xffff ? 0 : density,
+                r.getDisplayMetrics().densityDpi, null, null);
         BitmapFactory.Options o = new BitmapFactory.Options();
         o.inTargetDensity = r.getDisplayMetrics().densityDpi;
         o.inDensity = density == 0 ? 160 : density == 0xffff ? o.inTargetDensity : density;
         Rect pad = new Rect();
         Bitmap b = BitmapFactory.meglerDecode(data, pad, o);
-        if (b == null) throw new Resources.NotFoundException("cannot decode " + path);
+        // (No picture, as on Android, whose getDrawable gives null for one: some apps count on it.)
+        if (b == null) { android.util.Log.w("Resources", "the picture " + path + " cannot be decoded: none"); return null; }
         return Drawable.meglerOf(r, b, pad, path);
     }
 
@@ -152,29 +164,49 @@ public final class ResInflate {
         case "ripple": {
             TypedArray a = attrs(r, t, set, S.RippleDrawable);
             ColorStateList c = a.getColorStateList(S.RippleDrawable_color);
+            int radius = a.getDimensionPixelSize(S.RippleDrawable_radius, RippleDrawable.RADIUS_AUTO);
             a.recycle();
             RippleDrawable rd = new RippleDrawable(c != null ? c : ColorStateList.valueOf(0x1F000000), null, null);
+            rd.setRadius(radius);
             layers(r, p, t, set, rd);
             return rd;
         }
-        case "bitmap": case "nine-patch": {
+        case "bitmap": {
             TypedArray a = attrs(r, t, set, S.BitmapDrawable);
             Drawable src = a.getDrawable(S.BitmapDrawable_src);
-            int gravity = a.getInt(S.BitmapDrawable_gravity, android.view.Gravity.FILL);
-            int tile = a.getInt(S.BitmapDrawable_tileMode, -1);
             Tint tint = Tint.of(a, S.BitmapDrawable_tint, S.BitmapDrawable_tintMode);
-            float alpha = a.getFloat(S.BitmapDrawable_alpha, 1f);
-            boolean aa = a.getBoolean(S.BitmapDrawable_antialias, false);
+            Drawable made = src;
+            if (src instanceof BitmapDrawable) {
+                BitmapDrawable d = new BitmapDrawable(r, ((BitmapDrawable) src).getBitmap());
+                made = d;
+                if (a.hasValue(S.BitmapDrawable_mipMap)) d.setMipMap(a.getBoolean(S.BitmapDrawable_mipMap, false));
+                d.setAutoMirrored(a.getBoolean(S.BitmapDrawable_autoMirrored, false));
+                d.meglerBaseAlpha(a.getFloat(S.BitmapDrawable_alpha, 1));
+                d.setAntiAlias(a.getBoolean(S.BitmapDrawable_antialias, d.hasAntiAlias()));
+                d.setFilterBitmap(a.getBoolean(S.BitmapDrawable_filter, d.isFilterBitmap()));
+                d.setDither(a.getBoolean(S.BitmapDrawable_dither, d.getPaint().isDither()));
+                d.setGravity(a.getInt(S.BitmapDrawable_gravity, android.view.Gravity.FILL));
+                /* (tileMode for both ways, then one for each; "disabled" is -1.) */
+                int both = a.getInt(S.BitmapDrawable_tileMode, -2), x = a.getInt(S.BitmapDrawable_tileModeX, both), y = a.getInt(S.BitmapDrawable_tileModeY, both);
+                d.setTileModeXY(tile(x), tile(y));
+            }
             a.recycle();
             skip(p);
-            if (src instanceof BitmapDrawable) {
-                BitmapDrawable bd = new BitmapDrawable(r, ((BitmapDrawable) src).getBitmap());
-                bd.setGravity(gravity);
-                bd.setAntiAlias(aa);
-                if (tile >= 0) { Shader.TileMode m = tile == 1 ? Shader.TileMode.REPEAT : tile == 2 ? Shader.TileMode.MIRROR : Shader.TileMode.CLAMP; bd.setTileModeXY(m, m); }
-                if (alpha != 1f) bd.setAlpha(Math.round(alpha * 255));
-                return Tint.apply(tint, bd, bd.getState());
+            return made == null ? null : Tint.apply(tint, made, made.getState());
+        }
+        case "nine-patch": {
+            TypedArray a = attrs(r, t, set, S.NinePatchDrawable);
+            Drawable src = a.getDrawable(S.NinePatchDrawable_src);
+            Tint tint = Tint.of(a, S.NinePatchDrawable_tint, S.NinePatchDrawable_tintMode);
+            if (src instanceof NinePatchDrawable) {
+                NinePatchDrawable d = (NinePatchDrawable) src.mutate();
+                src = d;
+                d.setDither(a.getBoolean(S.NinePatchDrawable_dither, false));
+                d.setAutoMirrored(a.getBoolean(S.NinePatchDrawable_autoMirrored, false));
+                d.meglerBaseAlpha(a.getFloat(S.NinePatchDrawable_alpha, 1));
             }
+            a.recycle();
+            skip(p);
             return src == null ? null : Tint.apply(tint, src, src.getState());
         }
         case "inset": {
@@ -214,7 +246,10 @@ public final class ResInflate {
             Drawable d = a.getDrawable(S.RotateDrawable_drawable);
             RotateDrawable rd = new RotateDrawable();
             rd.setFromDegrees(a.getFloat(S.RotateDrawable_fromDegrees, 0)); rd.setToDegrees(a.getFloat(S.RotateDrawable_toDegrees, 360));
-            rd.setPivotX(fraction(a, S.RotateDrawable_pivotX, 0.5f)); rd.setPivotY(fraction(a, S.RotateDrawable_pivotY, 0.5f));
+            /* (A part of it as "50%", or pixels.) */
+            TypedValue x = a.peekValue(S.RotateDrawable_pivotX), y = a.peekValue(S.RotateDrawable_pivotY);
+            if (x != null) { rd.setPivotXRelative(x.type == TypedValue.TYPE_FRACTION); rd.setPivotX(x.type == TypedValue.TYPE_FRACTION ? x.getFraction(1, 1) : x.getFloat()); }
+            if (y != null) { rd.setPivotYRelative(y.type == TypedValue.TYPE_FRACTION); rd.setPivotY(y.type == TypedValue.TYPE_FRACTION ? y.getFraction(1, 1) : y.getFloat()); }
             a.recycle();
             if (d == null) d = child(r, p, t); else skip(p);
             rd.setDrawable(d);
@@ -271,6 +306,7 @@ public final class ResInflate {
         }
         case "vector": return VectorDrawable.meglerInflate(r, p, t, set);
         case "animated-vector": return read(new AnimatedVectorDrawable(), r, p, t, set);
+        case "animated-image": return read(new android.graphics.drawable.AnimatedImageDrawable(), r, p, t, set);
         case "adaptive-icon": case "maskable-icon": {
             Drawable background = null, foreground = null, monochrome = null;
             int depth = p.getDepth() + 1, tt;
@@ -324,7 +360,7 @@ public final class ResInflate {
             return c;
         }
     }
-    /** The private attributes frameDuration and framesCount in android.R.styleable.AnimatedRotateDrawable (megler.Styleables). */
+    /** The private attributes frameDuration and framesCount in android.R.styleable.AnimatedRotateDrawable (android.R, by tools/compat/styleables.py). */
     private static final int ANIMATED_ROTATE_FRAME_DURATION = 4, ANIMATED_ROTATE_FRAMES_COUNT = 5;
     private static float pct(String s) { if (s == null) return -1; s = s.trim(); try { return s.endsWith("%") ? Float.parseFloat(s.substring(0, s.length() - 1)) / 100f : Float.parseFloat(s); } catch (NumberFormatException e) { return -1; } }
     /**
@@ -356,6 +392,7 @@ public final class ResInflate {
         if (v.type == TypedValue.TYPE_FLOAT) return v.getFloat();
         return def;
     }
+    private static Shader.TileMode tile(int mode) { return mode == 0 ? Shader.TileMode.CLAMP : mode == 1 ? Shader.TileMode.REPEAT : mode == 2 ? Shader.TileMode.MIRROR : null; }
     /** Skip to the end of the current element. */
     static void skip(XmlPullParser p) throws Exception {
         int depth = p.getDepth(), t;
@@ -386,6 +423,16 @@ public final class ResInflate {
 
     private static LayerDrawable layers(Resources r, XmlPullParser p, Resources.Theme t, AttributeSet set, LayerDrawable into) throws Exception {
         LayerDrawable ld = into != null ? into : new LayerDrawable(new Drawable[0]);
+        /* (A ripple's layers are stacked unless it says otherwise.) */
+        if (ld instanceof android.graphics.drawable.RippleDrawable) ld.setPaddingMode(LayerDrawable.PADDING_MODE_STACK);
+        TypedArray own = attrs(r, t, set, LAYERS);
+        int padS = own.getDimensionPixelOffset(5, -1), padE = own.getDimensionPixelOffset(6, -1), padT = own.getDimensionPixelOffset(1, -1), padB = own.getDimensionPixelOffset(3, -1);
+        if (padS >= 0 || padE >= 0) ld.setPaddingRelative(padS, padT, padE, padB);
+        else ld.setPadding(own.getDimensionPixelOffset(0, -1), padT, own.getDimensionPixelOffset(2, -1), padB);
+        ld.setOpacity(own.getInt(4, android.graphics.PixelFormat.UNKNOWN));
+        ld.setPaddingMode(own.getInt(8, ld.getPaddingMode()));
+        boolean mirrored = own.getBoolean(7, false);
+        own.recycle();
         int depth = p.getDepth() + 1, tt;
         while ((tt = p.next()) != XmlPullParser.END_DOCUMENT && (p.getDepth() >= depth || tt != XmlPullParser.END_TAG)) {
             if (tt != XmlPullParser.START_TAG || p.getDepth() > depth || !"item".equals(p.getName())) continue;
@@ -400,17 +447,19 @@ public final class ResInflate {
             a.recycle();
             if (d == null) d = child(r, p, t);
             if (d == null) continue;
-            if (into instanceof RippleDrawable && id == android.R.id.mask) { ((RippleDrawable) into).meglerSetMask(d); continue; }   // Megler: see the top of the file
             int i = ld.addLayer(d);
-            if (s != Integer.MIN_VALUE) l = s;
-            if (e != Integer.MIN_VALUE) rt = e;
             ld.setLayerInset(i, l, tp, rt, b);
-            if (w > 0 || h > 0) ld.setLayerSize(i, w, h);
+            if (s != Integer.MIN_VALUE) ld.setLayerInsetStart(i, s);
+            if (e != Integer.MIN_VALUE) ld.setLayerInsetEnd(i, e);
+            if (w >= 0 || h >= 0) ld.setLayerSize(i, w, h);
             if (g != 0) ld.setLayerGravity(i, g);
             ld.setId(i, id);
         }
+        if (mirrored) ld.setAutoMirrored(true);
         return ld;
     }
+    private static final int[] LAYERS = { android.R.attr.paddingLeft, android.R.attr.paddingTop, android.R.attr.paddingRight, android.R.attr.paddingBottom, android.R.attr.opacity,
+        android.R.attr.paddingStart, android.R.attr.paddingEnd, android.R.attr.autoMirrored, android.R.attr.paddingMode };
 
     private static Drawable shape(Resources r, XmlPullParser p, Resources.Theme t, AttributeSet set) throws Exception {
         GradientDrawable g = new GradientDrawable();
@@ -585,22 +634,73 @@ public final class ResInflate {
     }
 
     // =============================================================== fonts
+    /* A family that is no file of the app's but another app's to give (android:fontProviderAuthority and the rest: Google's fonts, by Google Play services),
+       asked for as FontResourcesParser and Typeface.createFromResources do: one of the system's by its name where the family names one, else the provider's,
+       waited for half a second and there the next time, the usual font until then. Null for a family that names no provider. */
+    private static Typeface ofProvider(Resources r, AttributeSet set) {
+        final TypedArray a = r.obtainAttributes(set, android.R.styleable.FontFamily);
+        final String authority = a.getString(android.R.styleable.FontFamily_fontProviderAuthority), owner = a.getString(android.R.styleable.FontFamily_fontProviderPackage),
+            query = a.getString(android.R.styleable.FontFamily_fontProviderQuery), system = a.getString(android.R.styleable.FontFamily_fontProviderSystemFontFamily);
+        final int certificates = a.getResourceId(android.R.styleable.FontFamily_fontProviderCerts, 0);
+        a.recycle();
+        if (authority == null || owner == null || query == null) return null;
+        if (system != null) {
+            final Typeface t = Typeface.create(system, Typeface.NORMAL);
+            if (t != null && t != Typeface.DEFAULT) return t;
+        }
+        final java.util.List<java.util.List<byte[]>> trusted = new java.util.ArrayList<>();
+        if (certificates != 0) {
+            final TypedArray of = r.obtainTypedArray(certificates);
+            final boolean sets = of.length() > 0 && of.getResourceId(0, 0) != 0;   // (an array of arrays, or one set alone)
+            for (int i = 0; i < (sets ? of.length() : 1); i++) {
+                final java.util.List<byte[]> one = new java.util.ArrayList<>();
+                for (String c : r.getStringArray(sets ? of.getResourceId(i, 0) : certificates)) one.add(android.util.Base64.decode(c, android.util.Base64.DEFAULT));
+                trusted.add(one);
+            }
+            of.recycle();
+        }
+        final android.content.Context app = AppRunner.application();
+        if (app == null) return Typeface.DEFAULT;
+        android.provider.FontsContract.setApplicationContextForResources(app);
+        final Typeface t = android.provider.FontsContract.getFontSync(new android.provider.FontRequest(authority, owner, query, trusted));
+        return t == null ? Typeface.DEFAULT : t;
+    }
     public static Typeface fontFamily(Resources r, XmlPullParser p) {
         try {
             toStart(p);
-            Typeface best = null; int bestScore = Integer.MAX_VALUE;
+            if (!"font-family".equals(p.getName())) return null;
+            final Typeface asked = ofProvider(r, as(p));
+            if (asked != null) return asked;
+            /* Every file of the family with its style; it is the one nearest to a regular one until a bold or an italic is asked for (Typeface.Part). */
+            final java.util.ArrayList<Typeface.Part> all = new java.util.ArrayList<>();
             int depth = p.getDepth() + 1, tt;
             while ((tt = p.next()) != XmlPullParser.END_DOCUMENT && (p.getDepth() >= depth || tt != XmlPullParser.END_TAG)) {
                 if (tt != XmlPullParser.START_TAG || !"font".equals(p.getName())) continue;
                 AttributeSet set = as(p);
                 TypedArray a = r.obtainAttributes(set, S.FontFamilyFont);
-                int id = a.getResourceId(S.FontFamilyFont_font, 0), w = a.getInt(S.FontFamilyFont_fontWeight, 400), st = a.getInt(S.FontFamilyFont_fontStyle, 0);
+                int id = a.getResourceId(S.FontFamilyFont_font, 0), w = a.getInt(S.FontFamilyFont_fontWeight, -1), st = a.getInt(S.FontFamilyFont_fontStyle, -1);
+                int ttc = a.getInt(S.FontFamilyFont_ttcIndex, 0);
+                String axes = a.getString(S.FontFamilyFont_fontVariationSettings);
                 a.recycle();
-                if (id == 0) { String v = set.getAttributeValue("http://schemas.android.com/apk/res-auto", "font"); if (v != null && v.startsWith("@")) id = Integer.parseInt(v.substring(1)); }
-                int score = Math.abs(w - 400) + st * 1000;
-                if (id != 0 && score < bestScore) { try { best = r.getFont(id); bestScore = score; } catch (Exception e) {} }
+                if (id == 0) {
+                    /* (A family written for AndroidX alone, its attributes the app's own.) */
+                    final String app = "http://schemas.android.com/apk/res-auto", v = set.getAttributeValue(app, "font");
+                    if (v != null && v.startsWith("@")) id = Integer.parseInt(v.substring(1));
+                    w = set.getAttributeIntValue(app, "fontWeight", w);
+                    st = set.getAttributeIntValue(app, "fontStyle", st);
+                    ttc = set.getAttributeIntValue(app, "ttcIndex", ttc);
+                    if (axes == null) axes = set.getAttributeValue(app, "fontVariationSettings");
+                }
+                if (id == 0) continue;
+                final TypedValue v = new TypedValue();
+                try { r.getValue(id, v, true); } catch (Resources.NotFoundException e) { continue; }
+                if (v.string == null || v.string.toString().endsWith(".xml")) continue;
+                final FontFace f = r.meglerFont(v.string.toString(), id);
+                if (!f.isFont()) throw new Resources.NotFoundException("Font resource ID #0x" + Integer.toHexString(id) + " could not be retrieved.");
+                all.add(Typeface.Part.of(f, ttc, axes == null ? null : android.graphics.fonts.FontVariationAxis.fromFontVariationSettings(axes), w, st));
             }
-            return best != null ? best : Typeface.DEFAULT;
-        } catch (Exception e) { return Typeface.DEFAULT; }
+            // (A family with no font in it is none, as Android's Resources.getFont says.)
+            return all.isEmpty() ? null : Typeface.meglerOfFamily(all.toArray(new Typeface.Part[0]));
+        } catch (Resources.NotFoundException e) { throw e; } catch (Exception e) { return Typeface.DEFAULT; }
     }
 }

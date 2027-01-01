@@ -35,6 +35,8 @@ u32 mg_core_wx_flips(void);
  * so, and its end -- the shell told how it went, and the calling thread held until the process ends.
  */
 bool mg_compile_only(void);
+bool mg_compile_shared(void);           /* what it leaves out: megler_compile_leaves_out */
+bool mg_compile_into_memory(void);
 void mg_compile_only_done(int result, const char *said);
 /*
  * 32-bit ARM and ARM64: the system calls of svc led out of their libraries (mg_arm_svc_call, mg_arm64_syscall_call) so
@@ -66,7 +68,23 @@ void mg_props_each(void (*fn)(const char *name, const char *value, void *user), 
 /* The memory the app is told the phone has (/proc/meminfo, sysinfo, sysconf, ActivityManager): the flag memory-<MB>'s, else
    the process's limit; 0 where neither is known (mg_api.c). */
 u64 mg_mem_told(void);
+/* And what of it is free, `total` being what the caller tells of (mg_mem_told, or its own number where that is not known): what the app does not use, but no more
+   than the system lets it take (mg_mem_room). With the flag memory-<MB> what the app does not use, whatever the phone has. */
+u64 mg_mem_told_free(u64 total);
 void mg_core_set_arm_state(int state);
+
+/*
+ * The build this program is, for what a build keeps on disk that is good for itself alone (the JIT's caches, the records of the
+ * loader's patches): the FNV-1a 64 `h` gone on over the image the core is -- its PE header's time stamp, size and checksum, its
+ * Mach-O's UUID, its ELF's build ID --, the same in each start of one build and another's at each link; 0 where the image has none.
+ */
+u64 mg_core_image_identity(u64 h);
+
+/*
+ * The app's main message loop made to come round at once, from any thread that waits for what it does between its messages (the
+ * Java driver's, drivers/mg_java.c); NULL where no such loop runs. It sleeps while there is nothing for it.
+ */
+extern void (*volatile mg_main_loop_wake)(void);
 
 /* Called with a description of a fault in guest code that nothing could repair, before the process ends. */
 void mg_core_set_crash_hook(void (*hook)(const char *report));

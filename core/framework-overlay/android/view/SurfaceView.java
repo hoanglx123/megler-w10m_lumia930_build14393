@@ -1,6 +1,6 @@
 // Overlay of core/framework/src/android/view/SurfaceView.java (tools/build-framework.sh).
 // It differs in when the view clears its area of the window -- "punches the hole" through which a surface under the window
-// shows: only once there is something under it to see, as Android's does. Two statements of onDraw. And in that the
+// shows: only once there is something under it to see, as Android's does. Two statements of draw(). And in that the
 // surface has its size when surfaceCreated is called, so that a canvas can be had in it (sizeChanged).
 //
 // Why. Android's SurfaceView clears its area only when mDrawFinished is set, which happens when the surface's first frame
@@ -18,7 +18,7 @@
 // for every surface, EGL or not, since native code's windows of it (ANativeWindow_fromSurface) are no longer valid from then on.
 // And a frame that is a whole bitmap already, which the camera's preview posts (android.hardware.Camera, the overlay's):
 // meglerPostBitmap makes it the front buffer as it is, without drawing it into a canvas of the surface's, which on the
-// graphics processor would cost a canvas's read-back for every picture; onDraw scales it to the view as it does any frame.
+// graphics processor would cost a canvas's read-back for every picture; draw() scales it to the view as it does any frame.
 // meglerFrameDrawn says whether the window has drawn the last one, so that a camera faster than the window skips pictures
 // the window would never show.
 // And the surface's place among the window's views, as Android orders a SurfaceView's surface (its sublayer): under the
@@ -31,7 +31,7 @@
 // again when shown, as Android's is.
 // Everything else is the original's, unchanged.
 // And MediaCodec's pictures decoded on the graphics processor (meglerGpuId, meglerGpuFrame): the surface has an id the shell
-// keeps them under, as a TextureView's texture has, and onDraw draws the newest from there (Canvas.meglerDrawTexture),
+// keeps them under, as a TextureView's texture has, and draw() draws the newest from there (Canvas.meglerDrawTexture),
 // scaled to the view or cropped to it as the codec's scaling mode says, where the shell lays it under the views as it
 // does a TextureView's. The codec drew each picture read back into a bitmap into this surface's canvas, and the window
 // drew that canvas's bitmap, read back and sent up again: three 1920x1080 copies through the memory a picture, and
@@ -53,9 +53,9 @@ public class SurfaceView extends View {
     private final ArrayList<SurfaceHolder.Callback> mCallbacks = new ArrayList<>();
     private final Surface mSurface = new Surface();
     private final Object mLock = new Object();
-    private Bitmap mFront, mBack;
-    private Canvas mBackCanvas;
-    private boolean mCreated, mLocked, mFixed, mHasFrame, mDrawn = true;
+    private Bitmap mFront, mBack, mThird;
+    private Canvas mFrontCanvas, mBackCanvas, mThirdCanvas;
+    private boolean mCreated, mLocked, mFixed, mHasFrame, mThirdRefused, mDrawn = true;
     private int mFixedW, mFixedH, mFormat = PixelFormat.OPAQUE, mSurfaceW, mSurfaceH;
     /** Android's sublayer of the surface: -2 under the window (APPLICATION_MEDIA_SUBLAYER), -1 a media overlay, 1 on top. */
     private int mSubLayer = -2;
@@ -63,7 +63,7 @@ public class SurfaceView extends View {
        (0: the newest frame is a bitmap, or none), its size, and the codec's scaling mode. */
     private int mGpuId;
     private volatile long mGpuAt;
-    private volatile int mGpuW, mGpuH, mGpuScaling;
+    private volatile int mGpuW, mGpuH, mGpuScaling, mGpuTurn;
     private final Paint mClear = new Paint(), mBlit = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final SurfaceHolder mHolder = new SurfaceHolder() {
         public void addCallback(Callback c) { synchronized (mCallbacks) { if (!mCallbacks.contains(c)) mCallbacks.add(c); } }
@@ -73,7 +73,11 @@ public class SurfaceView extends View {
         public void setFixedSize(int w, int h) { mFixed = true; mFixedW = w; mFixedH = h; post(() -> sizeChanged()); }
         public void setSizeFromLayout() { mFixed = false; post(() -> sizeChanged()); }
         public void setFormat(int f) { if (f != mFormat) { mFormat = f; if (mGL) invalidate(); } }
-        public void setKeepScreenOn(boolean b) { SurfaceView.this.setKeepScreenOn(b); }
+        /* (From a player's thread too.) */
+        public void setKeepScreenOn(boolean b) {
+            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) SurfaceView.this.setKeepScreenOn(b);
+            else SurfaceView.this.post(() -> SurfaceView.this.setKeepScreenOn(b));
+        }
         public Canvas lockCanvas() { return lock(null); }
         public Canvas lockCanvas(Rect dirty) { return lock(dirty); }
         public void unlockCanvasAndPost(Canvas c) { post(c); }
@@ -103,7 +107,10 @@ public class SurfaceView extends View {
         mGL = gl;
         // The hole itself changes on the view's thread, with the view invalidated there: set from EGL's thread, a frame
         // drawn in part between the two would draw a hole the dirty region did not have (or the other way round).
-        post(() -> { if (mGLHole != mGL) { mGLHole = mGL; invalidate(); } });
+        // Drawn for every surface made, not for the first alone: its place is said as the view is drawn (onDraw), and the core forgets it with the view's last
+        // surface. Kodi makes one, destroys it and makes another before it draws: the second had no place, and nothing of it was seen on a phone whose system
+        // puts the windows together.
+        post(() -> { if (mGLHole != mGL || gl) { mGLHole = mGL; invalidate(); } });
     }
     /** What onDraw draws by: mGL as the view's own thread last took it (meglerSetGL). */
     private boolean mGLHole;
@@ -171,7 +178,19 @@ public class SurfaceView extends View {
         int gpu;
         synchronized (mLock) { gpu = mGpuId; mGpuId = 0; mGpuAt = 0; }
         if (gpu != 0) megler.Gfx.textureGone(gpu);
-        synchronized (mLock) { mCreated = false; mHasFrame = false; mLock.notifyAll(); }
+        synchronized (mLock) {
+            mCreated = false;
+            mHasFrame = false;
+            if (!mLocked) releaseBuffers();
+            mLock.notifyAll();
+        }
+    }
+    private void releaseBuffers() {
+        if (mFrontCanvas != null) { mFrontCanvas.meglerRelease(); mFrontCanvas = null; }
+        if (mBackCanvas != null) { mBackCanvas.meglerRelease(); mBackCanvas = null; }
+        if (mThirdCanvas != null) { mThirdCanvas.meglerRelease(); mThirdCanvas = null; }
+        mFront = mBack = mThird = null;
+        mThirdRefused = false;
     }
     /** Software drawing: a canvas on the back buffer (kept from the last frame, as Android's is). */
     private Canvas lock(Rect dirty) {
@@ -180,11 +199,40 @@ public class SurfaceView extends View {
             while (mLocked) { try { mLock.wait(); } catch (InterruptedException e) { return null; } if (!mCreated) return null; }
             int w = mSurfaceW, h = mSurfaceH;
             if (w <= 0 || h <= 0) return null;
-            if (mBack == null || mBack.getWidth() != w || mBack.getHeight() != h) {
+            if (mBack != null && (mBack.getWidth() != w || mBack.getHeight() != h)) {
                 if (mBackCanvas != null) mBackCanvas.meglerRelease();
-                mBack = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-                mBackCanvas = new Canvas(mBack);
-                if (mFront != null) mBackCanvas.drawBitmap(mFront, 0, 0, null);
+                mBackCanvas = null;
+                mBack = null;
+            }
+            if (mThird != null && (mThird.getWidth() != w || mThird.getHeight() != h)) {
+                if (mThirdCanvas != null) mThirdCanvas.meglerRelease();
+                mThirdCanvas = null;
+                mThird = null;
+                mThirdRefused = false;
+            }
+            if (mBack == null) {
+                if (mThird != null) {
+                    if (!mThirdRefused) {
+                        try {
+                            mBack = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                        } catch (OutOfMemoryError e) {
+                            mThirdRefused = true;
+                        }
+                    }
+                    if (mBack == null) {
+                        mBack = mThird;
+                        mBackCanvas = mThirdCanvas;
+                        mThird = null;
+                        mThirdCanvas = null;
+                    }
+                } else {
+                    mBack = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                }
+            }
+            if (mBackCanvas == null) mBackCanvas = new Canvas(mBack);
+            if (mFront != null) {
+                mBackCanvas.drawColor(0, PorterDuff.Mode.CLEAR);
+                mBackCanvas.drawBitmap(mFront, 0, 0, null);
             }
             mLocked = true;
             int save = mBackCanvas.save();
@@ -198,13 +246,32 @@ public class SurfaceView extends View {
         synchronized (mLock) {
             if (!mLocked) throw new IllegalStateException("Surface was not locked");
             mBackCanvas.restoreToCount(mSaveMegler);
-            // swap: the posted buffer becomes the front, the next lock draws on a copy of it
-            Bitmap f = mFront;
+            if (!mCreated) {
+                mLocked = false;
+                releaseBuffers();
+                mLock.notifyAll();
+                return;
+            }
+            // Swap: the posted buffer becomes the front keeping its owned canvas so draw_canvas composes on the GPU without
+            // a CPU readback; the previous front waits one turn in mThird while the render thread may still draw a recorded
+            // list referencing it, and the next lock copies the newest front into the oldest buffer.
+            Bitmap oldFront = mFront;
+            Canvas oldFrontCanvas = mFrontCanvas;
             mFront = mBack;
-            if (f != null && f.getWidth() == mFront.getWidth() && f.getHeight() == mFront.getHeight()) { mBackCanvas.meglerRelease(); mBack = f; mBackCanvas = new Canvas(mBack); mBackCanvas.drawBitmap(mFront, 0, 0, null); }
-            else { mBack = null; if (mBackCanvas != null) mBackCanvas.meglerRelease(); mBackCanvas = null; }
+            mFrontCanvas = mBackCanvas;
+            mBack = mThird;
+            mBackCanvas = mThirdCanvas;
+            if (oldFront != null && oldFrontCanvas != null && oldFront.getWidth() == mFront.getWidth() && oldFront.getHeight() == mFront.getHeight()) {
+                mThird = oldFront;
+                mThirdCanvas = oldFrontCanvas;
+            } else {
+                if (oldFrontCanvas != null) oldFrontCanvas.meglerRelease();
+                mThird = null;
+                mThirdCanvas = null;
+            }
             mHasFrame = true;
             mGpuAt = 0;
+            mDrawn = false;
             mLocked = false;
             mLock.notifyAll();
         }
@@ -218,10 +285,8 @@ public class SurfaceView extends View {
     public boolean meglerPostBitmap(Bitmap b) {
         synchronized (mLock) {
             if (!mCreated || mLocked || b == null) return false;
+            releaseBuffers();
             mFront = b;
-            if (mBackCanvas != null) mBackCanvas.meglerRelease();
-            mBack = null;
-            mBackCanvas = null;
             mHasFrame = true;
             mGpuAt = 0;
             mDrawn = false;
@@ -245,30 +310,55 @@ public class SurfaceView extends View {
      * VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING). `shown`: the shell has composed the window with it already, the video
      * lying under the views, and the view is not drawn again for it.
      */
-    public void meglerGpuFrame(int w, int h, int scaling, boolean shown) {
+    public void meglerGpuFrame(int w, int h, int scaling, boolean shown) { meglerGpuFrame(w, h, scaling, shown, 0); }
+    /** And one that is to be turned as it is shown (megler.media.Turn). */
+    public void meglerGpuFrame(int w, int h, int scaling, boolean shown, int turn) {
+        // (Shown as the view last drew it: turned otherwise than that, it is to be drawn again.)
+        if (mGpuTurn != turn) shown = false;
+        mGpuTurn = turn;
         mGpuW = w;
         mGpuH = h;
         mGpuScaling = scaling;
         mGpuAt = System.nanoTime();
         if (!shown) postInvalidate();
     }
-    /** For PixelCopy: the newest frame where it is a bitmap; or null, and into gpu the id and the size of one on the graphics processor. */
+    /** For PixelCopy: the newest frame where it is a bitmap; or null, and into gpu the id, the size and the turn of one on the graphics processor. */
     Bitmap meglerFrame(int[] gpu) {
         synchronized (mLock) {
             if (!mCreated || mGL) return null;
-            if (mGpuId != 0 && mGpuAt != 0) { gpu[0] = mGpuId; gpu[1] = mGpuW; gpu[2] = mGpuH; return null; }
+            if (mGpuId != 0 && mGpuAt != 0) { gpu[0] = mGpuId; gpu[1] = mGpuW; gpu[2] = mGpuH; gpu[3] = mGpuTurn; return null; }
             return mHasFrame ? mFront : null;
         }
     }
     /** Whether the window has drawn the last frame posted as a bitmap (true when none waits). */
     public boolean meglerFrameDrawn() { synchronized (mLock) { return mDrawn || !mCreated; } }
+    /**
+     * The surface's frame, or its hole, and then the view's own drawing over it, as Android has them: SurfaceFlinger shows the
+     * surface, and draw() clears its place in the window before the view draws. It was drawn by onDraw, which an app's view may
+     * have for itself without asking for this one's: Cool Reader's page (ReaderView.ReaderSurface, whose onDraw draws the page
+     * on the surface with lockCanvas and no more) was never seen, the wooden table behind it alone (an iPad 2, 0.1.0.0-105).
+     * A surface over the window (setZOrderOnTop) is over what its view draws too, a background among it.
+     */
     @Override public void draw(Canvas c) {
+        final boolean over = mSubLayer > 0;
+        if (!over) meglerDrawSurface(c);
         super.draw(c);
+        if (over) meglerDrawSurface(c);
     }
-    @Override protected void onDraw(Canvas c) {
+    private void meglerDrawSurface(Canvas c) {
+        final int x = getScrollX(), y = getScrollY();
+        if (x != 0 || y != 0) c.translate(x, y);
+        meglerDrawFrame(c);
+        if (x != 0 || y != 0) c.translate(-x, -y);
+    }
+    private void meglerDrawFrame(Canvas c) {
         int gpu = mGpuId;
         if (gpu != 0 && mGpuAt != 0 && !mGLHole) {
-            int w = getWidth(), h = getHeight(), vw = mGpuW, vh = mGpuH;
+            int turn = mGpuTurn, all = c.save(), w = getWidth(), h = getHeight(), vw = mGpuW, vh = mGpuH;
+            if (turn != 0) {
+                megler.media.Turn.canvas(c, turn, w, h);
+                if (megler.media.Turn.aside(turn)) { int side = w; w = h; h = side; }
+            }
             if (mGpuScaling == android.media.MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING && vw > 0 && vh > 0) {
                 float sc = Math.max((float) w / vw, (float) h / vh), sw = vw * sc, sh = vh * sc;
                 int save = c.save();
@@ -278,6 +368,7 @@ public class SurfaceView extends View {
             } else {
                 c.meglerDrawTexture(gpu, 0, 0, w, h, 255);
             }
+            c.restoreToCount(all);
             synchronized (mLock) { mDrawn = true; }
             return;
         }
@@ -293,7 +384,10 @@ public class SurfaceView extends View {
         // nothing has drawn yet -- a GLSurfaceView whose renderer never started, a software one before its first frame -- is no
         // hole, as on Android: the views behind it are seen. One on top of the window makes no hole: its frame is over the views.
         if (mGLHole) {
-            if (mSubLayer < 0) c.drawRect(0, 0, getWidth(), getHeight(), mClear);
+            if (mSubLayer < 0) {
+                Canvas.sMeglerHole = true;
+                try { c.drawRect(0, 0, getWidth(), getHeight(), mClear); } finally { Canvas.sMeglerHole = false; }
+            }
             // And the core is told where it is, as this picture of the views has it, and how: the frame goes there.
             getLocationOnScreen(mPlace);
             megler.EGLNative.place(this, mPlace[0], mPlace[1], getWidth(), getHeight(), meglerPlaceFlags());

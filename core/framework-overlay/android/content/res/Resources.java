@@ -155,7 +155,6 @@ public class Resources {
 
     public Resources(AssetManager a) { this(a, null, null); }
     public Resources(AssetManager a, DisplayMetrics m, Configuration c) {
-        /* a configuration given here overrides the device's only where it says something (Android's updateFrom) */
         setImpl(new ResourcesImpl(a, m, c, new android.view.DisplayAdjustments()));
     }
     /**
@@ -242,12 +241,13 @@ public class Resources {
                 if (t != null) return t;
             }
             String[] languages = tableLanguages();
-            byte[] data = megler.Native.readApkResourceTable(apk, languages);
-            ResTable t = new ResTable(data == null ? emptyTable() : data);
+            final ResTable whole = cutTable(apk, languages, 0);
+            ResTable t = whole != null ? whole : new ResTable(emptyTable());
             if (splits != null) for (int s : splits) {
-                byte[] sd = megler.Native.readApkResourceTable(s, languages);
-                if (sd == null) continue;
-                try { t.merge(new ResTable(sd)); }
+                try {
+                    final ResTable st = cutTable(s, languages, 0);
+                    if (st != null) t.merge(st);
+                }
                 catch (RuntimeException e) { android.util.Log.w("Resources", "the resources.arsc of a split of " + meglerDescribeTable(t) + " (APK " + s + "): " + e); }
             }
             synchronized (sLock) {
@@ -255,6 +255,13 @@ public class Resources {
             }
             return t;
         }
+    }
+    /* An APK's table with the resources of these languages: where it is kept since an earlier start, read there and not copied; else read, and kept. Null where the APK has none. */
+    private static ResTable cutTable(int apk, String[] languages, int dynamicId) {
+        final java.nio.ByteBuffer v = megler.Native.viewApkResourceTable(apk, languages);
+        if (v != null) return new ResTable(v.asReadOnlyBuffer(), dynamicId);
+        final byte[] data = megler.Native.readApkResourceTable(apk, languages);
+        return data != null ? new ResTable(data, dynamicId) : null;
     }
     /** English and the phone's languages, by the codes resource tables use. */
     private static String[] tableLanguages() {
@@ -272,6 +279,8 @@ public class Resources {
     static final int PLATFORM_RESOURCES_SDK = 28;
     /** After the core's number of the app's last split: its splits are APKs 2 on, as many as it is run with (Native.splitPaths). */
     private static int sSplitsEnd = -1;
+    /** The number after the last split's of the app (megler.FontFace). */
+    public static int meglerSplitsEnd() { return splitsEnd(); }
     private static int splitsEnd() {
         if (sSplitsEnd < 0) {
             String[] splits = megler.Native.splitPaths();
@@ -279,21 +288,35 @@ public class Resources {
         }
         return sSplitsEnd;
     }
+    /** The app's table, with its splits' merged into it: a Play install's split APKs (config.xxhdpi, config.en, feature splits) carry their own for the same package. */
+    private static ResTable readApp() {
+        ResTable t = tableOf(0, 0), app = t != null ? t : new ResTable(emptyTable());
+        for (int k = 2; k < splitsEnd(); k++) {
+            try {
+                ResTable st = tableOf(k, 0);
+                if (st != null) app.merge(st);
+            } catch (RuntimeException e) { android.util.Log.w("Resources", "split " + k + "'s resources.arsc: " + e); }
+        }
+        return app;
+    }
     /** The app's tables and the platform's, read once (ResourcesImpl). */
     static void meglerLoadTables() { loadTables(); }
+    /** The tables of APKs added to the app's own AssetManager whose package has the app's id, in the order they were (meglerAppHas): looked up after the app's. */
+    private static final java.util.ArrayList<ResTable> sAdded = new java.util.ArrayList<>();
+    /** The app's own table with its splits' in it, and nothing added. */
+    private static ResTable sAppAlone;
+    /* (sLock held) The app's table and those added to it, as one. */
+    private static ResTable withAdded(ResTable app) {
+        sAppAlone = app;
+        if (sAdded.isEmpty()) return app;
+        java.util.ArrayList<ResTable> all = new java.util.ArrayList<>();
+        all.add(app);
+        all.addAll(sAdded);
+        return ResTable.meglerJoined(all);
+    }
     private static void loadTables() {
         synchronized (sLock) {
-            if (sApp == null) {
-                ResTable t = tableOf(0, 0);
-                sApp = t != null ? t : new ResTable(emptyTable());
-                // a Play install's split APKs (config.xxhdpi, config.en, feature splits) carry their own tables for the same package
-                for (int k = 2; k < splitsEnd(); k++) {
-                    try {
-                        ResTable st = tableOf(k, 0);
-                        if (st != null) sApp.merge(st);
-                    } catch (RuntimeException e) { android.util.Log.w("Resources", "split " + k + "'s resources.arsc: " + e); }
-                }
-            }
+            if (sApp == null) sApp = withAdded(readApp());
             if (sFramework == null) {
                 ResTable t = tableOf(1, 0);
                 sFramework = t != null ? t : new ResTable(emptyTable());
@@ -307,10 +330,53 @@ public class Resources {
      * 650 when it was read: memory the phone did not have, and a collection every second or two (package 664).
      */
     private static ResTable tableOf(int apk, int dynamicId) {
+        /*
+         * A big table is cut down to English and the phone's languages, as another package's is (packageTable), where a view of
+         * the whole costs more than it is worth (megler.Native.cutsTables): with 1 GB of addresses or less (iOS: a quarter of
+         * them the system's shared cache) it is that many addresses for the process's life -- Android Settings' resources.arsc
+         * is 33 MB, mostly its strings in some ninety languages, and was 32 of the iPad 2's 750 MB in Google's sign-in, where
+         * they ran out (2026-12-19) --, and on BlackBerry 10 a view is read whole, into memory of the process's own: Play
+         * Store's 41 MB took a second of its main thread at each start, and stayed in its memory (a Passport, 2026-12-28).
+         * The cut table is kept beside the APK and read from there the next time (megler.Native.readApkResourceTable). An app
+         * that asks for a language that is not among those has the whole table from then on (meglerLanguage).
+         */
+        if (cutsTables() && megler.Native.apkFileLength(apk, "resources.arsc") >= (megler.Native.flag("cut-tables") ? 1 : 4 << 20)) {
+            String[] languages = tableLanguages();
+            ResTable cut = cutTable(apk, languages, dynamicId);
+            if (cut != null) {
+                if (apk == 0 || apk >= 2 && apk < splitsEnd()) sCut = languages;
+                return cut;
+            }
+        }
         java.nio.ByteBuffer v = megler.Native.mapApkFile(apk, "resources.arsc");
         if (v != null) return new ResTable(v.asReadOnlyBuffer(), dynamicId);
         byte[] d = megler.Native.readApkFile(apk, "resources.arsc");
         return d != null ? new ResTable(d, dynamicId) : null;
+    }
+    private static int sCutsTables = -1;
+    private static boolean cutsTables() {
+        if (sCutsTables < 0) sCutsTables = megler.Native.cutsTables() ? 1 : 0;
+        return sCutsTables == 1;
+    }
+    /** The languages the app's tables were cut to, null where they are whole. */
+    private static volatile String[] sCut;
+    /**
+     * Resources of the app's are asked for in a language (ResourcesImpl): where its tables were cut and it is not among those they
+     * were cut to -- an app's own choice of its language -- they are read whole now, and are so from then on.
+     */
+    static void meglerLanguage(String language) {
+        String[] cut = sCut;
+        if (cut == null || language == null || language.isEmpty()) return;
+        for (String l : cut) if (l.equals(language)) return;
+        synchronized (sLock) {
+            if (sCut == null) return;
+            sCut = null;
+            sCutsTables = 0;
+            /* (Others look things up meanwhile, in the table there is.) */
+            sApp = withAdded(readApp());
+            sBuckets = null;
+        }
+        android.util.Log.i("Resources", "the app's resources are asked for in " + language + ", which its table was cut without: read whole");
     }
     private static byte[] emptyTable() { return new byte[] { 2, 0, 12, 0, 12, 0, 0, 0, 0, 0, 0, 0 }; }
     /** A table with nothing in it: the app package of the platform's own resources (meglerPlatform). */
@@ -323,26 +389,46 @@ public class Resources {
             android.content.res.loader.ResourcesProvider p = loaderOf(id);
             if (p != null) return p.meglerTable();
         }
+        return tableBeneath(id);
+    }
+    /* The table of an id where no loader comes before it. */
+    private ResTable tableBeneath(int id) {
+        ResourcesImpl i = mResourcesImpl;
         int p = id >>> 24;
-        if (p == 0x7f && i.mPackageTable != null) return i.mPackageTable;
         if (p == 1) return sFramework;
+        final ResTable own = i.mPackageTable;
+        if (own != null && (p == 0x7f || own.byId[p] != null)) return own;
         ResTable lib = sLibs[p];
         return lib != null ? lib : i.mPlatformOnly ? none() : sApp;
     }
 
     // ---- Megler: resources loaders (see the top of the file); they are the implementation's (ResourcesImpl.mLoaders)
-    /** The provider of a loader whose table has this id, the last loader and provider added first; null when none has. */
+    /**
+     * The provider of a loader whose resource of this id is taken, null for the one beneath the loaders: as Android's AssetManager2
+     * chooses, the one whose configuration suits the device best, and of two as good the later one's -- a colour of an app's that it
+     * has for the night, or for the newer levels alone, stays over a loader's plain one.
+     */
     private android.content.res.loader.ResourcesProvider loaderOf(int id) {
         ResourcesImpl impl = mResourcesImpl;
-        android.content.res.loader.ResourcesLoader[] loaders = impl.mLoaders;
-        for (int i = loaders.length - 1; i >= 0; i--) {
-            android.content.res.loader.ResourcesProvider[] ps = loaders[i].meglerProviders();
-            for (int k = ps.length - 1; k >= 0; k--) {
-                ResTable t = ps[k].meglerTable();
-                if (t != null && t.find(id, impl.mCfg) != null) return ps[k];
+        android.content.res.loader.ResourcesProvider taken = null;
+        ResTable.Entry best = null;
+        boolean looked = false;
+        for (android.content.res.loader.ResourcesLoader l : impl.mLoaders) {
+            for (android.content.res.loader.ResourcesProvider p : l.meglerProviders()) {
+                ResTable t = p.meglerTable();
+                ResTable.Entry there = t != null ? t.find(id, impl.mCfg) : null;
+                if (there == null) continue;
+                if (!looked) {
+                    ResTable own = tableBeneath(id);
+                    best = own != null ? own.find(id, impl.mCfg) : null;
+                    looked = true;
+                }
+                if (best != null && impl.mCfg.isBetter(best.cfg, there.cfg)) continue;
+                best = there;
+                taken = p;
             }
         }
-        return null;
+        return taken;
     }
     /** The id of a resource of a loader's by its name, in the package named (null: any), the last added first; 0 for none. */
     private int loaderIdentifier(String pkg, String type, String name) {
@@ -421,27 +507,60 @@ public class Resources {
     private static final int[] sLibApks = new int[256];
     private static int sNextLibraryId = 0x02;
     /**
-     * Reads the resources.arsc of the APK the core has as number `apk` (megler.Native.addApk) as a shared library: its package
-     * (id 0 in the table, a dynamic one) is given the next free package id from 0x02 on, which is put in id[0], and its name in
-     * name[0]. id[0] stays 0 when the APK has no resources. AssetManager.addAssetPathAsSharedLibrary calls this.
+     * The table of the APK the core has as number `apk` (megler.Native.addApk; 0: the app's own), read for an AssetManager it is added to (AssetManager.opened); null where it has none. A
+     * shared library's -- its package has id 0 in it, a dynamic one, or it is added as a library (`library`) -- is given the next free package id from 0x02 on, under which every
+     * Resources of the process finds it; any other keeps the id it has. The id is put in id[0] and the package's name in name[0].
      */
-    static void meglerAddLibrary(int apk, int[] id, String[] name) {
-        int given;
-        synchronized (sLock) {
-            loadTables();
-            if (sNextLibraryId >= 0x7f) return;
-            given = sNextLibraryId++;
+    static ResTable meglerOpenTable(int apk, boolean library, int[] id, String[] name) {
+        loadTables();
+        if (apk == 0) {
+            id[0] = 0x7f;
+            name[0] = megler.Native.packageName();
+            synchronized (sLock) { return sAppAlone; }
         }
-        // (Read with the id it is given, outside sLock as another package's table is: an id of a library with no resources
-        // is left unused, which no table names.)
-        ResTable t = tableOf(apk, given);
-        if (t == null || t.packages.isEmpty()) return;
-        synchronized (sLock) {
-            sLibs[given] = t;
-            sLibApks[given] = apk;
+        // (Read outside sLock as another package's table is.)
+        ResTable t = tableOf(apk, 0);
+        if (t == null || t.packages.isEmpty()) return null;
+        int own = t.packages.get(0).id;
+        // (One with an id of its own names files of its own by it, a library or not.)
+        if (own != 0) sAnyAdded = true;
+        if (own == 0 || library) {
+            synchronized (sLock) {
+                while (sNextLibraryId < 0x7f && sLibs[sNextLibraryId] != null) sNextLibraryId++;
+                if (sNextLibraryId >= 0x7f) return null;
+                own = sNextLibraryId++;
+                t = new ResTable(t.b, own);
+                sLibs[own] = t;
+                sLibApks[own] = apk;
+            }
         }
-        id[0] = given;
+        t.meglerApk = apk;
+        id[0] = own;
         name[0] = t.packages.get(0).name;
+        return t;
+    }
+    /** Whether an APK was opened for an AssetManager under the ids it has: the files of its resources are its own (apkOf). */
+    private static volatile boolean sAnyAdded;
+    /** An APK whose package has the id `id` in it was added to the app's own AssetManager: its table is looked up after what there was for that id. */
+    static void meglerAppHas(ResTable t, int id) {
+        synchronized (sLock) {
+            if (id == 0x7f) {
+                sAdded.add(t);
+                sApp = withAdded(sAppAlone);
+                sBuckets = null;
+                return;
+            }
+            final ResTable was = sLibs[id];
+            if (was == null) {
+                sLibs[id] = t;
+                sLibApks[id] = t.meglerApk;
+            } else if (was != t) {
+                java.util.ArrayList<ResTable> both = new java.util.ArrayList<>();
+                both.add(was);
+                both.add(t);
+                sLibs[id] = ResTable.meglerJoined(both);
+            }
+        }
     }
     /** The core's number of the APK that holds the files of a resource id: the platform's (1), a library's, or the app's (0). */
     private int apkOf(int id) {
@@ -451,8 +570,14 @@ public class Resources {
             if (lp != null) return lp.meglerApk();
         }
         int p = id >>> 24;
+        if (p == 1) return 1;
+        // (Of an APK added to an AssetManager: that one's, whose entry was taken.)
+        if (sAnyAdded) {
+            final ResTable.Entry e = tableBeneath(id).find(id, impl.mCfg);
+            if (e != null && e.src.meglerApk >= 0) return e.src.meglerApk;
+        }
         if (p == 0x7f && impl.mPackageTable != null) return impl.mAssets.meglerPackageApk();
-        return p == 1 ? 1 : sLibs[p] != null ? sLibApks[p] : 0;
+        return sLibs[p] != null ? sLibApks[p] : 0;
     }
     /** The table of the shared library of that package name, or null. */
     private static ResTable library(String packageName) {
@@ -463,10 +588,18 @@ public class Resources {
         return null;
     }
 
+    /** The languages an AssetManager's APKs have resources in, as language tags, the platform's among them (AssetManager.getLocales). */
+    static void meglerLocales(AssetManager a, boolean platform, java.util.Set<String> out) {
+        loadTables();
+        if (platform) out.addAll(sFramework.meglerLocales());
+        final ResTable own = a.meglerTable(), t = own != null ? own : a.meglerPlatformOnly() ? null : sApp;
+        if (t != null) out.addAll(t.meglerLocales());
+    }
+
     public static Resources getSystem() {
         Resources r = sSystem;
         if (r != null) return r;
-        synchronized (sLock) { if (sSystem == null) sSystem = new Resources(new AssetManager()); return sSystem; }
+        synchronized (sLock) { if (sSystem == null) sSystem = new Resources(AssetManager.meglerForApp()); return sSystem; }
     }
     public final AssetManager getAssets() { return mResourcesImpl.mAssets; }
     public DisplayMetrics getDisplayMetrics() { return mResourcesImpl.mMetrics; }
@@ -478,14 +611,59 @@ public class Resources {
     // ---- raw lookups
     /** The entry's value, references followed (when resolveRefs), into out; false when there is none. */
     public boolean meglerValue(int id, TypedValue out, boolean resolveRefs) {
-        ResTable.Config cfg = mResourcesImpl.mCfg;
+        final ResourcesImpl i = mResourcesImpl;
+        final ResTable.Config cfg = i.mCfg;
+        if (!resolveRefs || i.mLoaders.length != 0) return meglerValue(id, out, resolveRefs, cfg);
+        Values kept = i.mValues;
+        if (kept == null || kept.cfg != cfg) i.mValues = kept = new Values(cfg);
+        final ResTable t = table(id);
+        if (kept.get(id, t, out)) return true;
+        if (!meglerValue(id, out, true, cfg)) return false;
+        kept.put(id, t, out);
+        return true;
+    }
+    /*
+     * The values found last, each resource's as it is in one configuration with its references followed, as Android's
+     * AssetManager2 keeps those it resolved: a page's views name the same few colours and sizes over and over. Each has the
+     * table it was found from: another in its place (APKs added, a language's) finds it anew.
+     */
+    static final class Values {
+        final ResTable.Config cfg;
+        private final int[] ids = new int[PLACES];
+        private final TypedValue[] values = new TypedValue[PLACES];
+        private final ResTable[] of = new ResTable[PLACES];
+        private static final int PLACES = 512;
+        Values(ResTable.Config cfg) { this.cfg = cfg; }
+        private static int at(int id) { return ((id * 0x9E3779B1) >>> 12) & (PLACES - 1); }
+        synchronized boolean get(int id, ResTable t, TypedValue out) {
+            final int h = at(id);
+            if (ids[h] != id || of[h] != t || values[h] == null) return false;
+            copy(values[h], out);
+            return true;
+        }
+        synchronized void put(int id, ResTable t, TypedValue v) {
+            final int h = at(id);
+            if (values[h] == null) values[h] = new TypedValue();
+            ids[h] = id;
+            of[h] = t;
+            copy(v, values[h]);
+        }
+        private static void copy(TypedValue from, TypedValue to) {
+            to.setTo(from);
+            to.changingConfigurations = from.changingConfigurations;
+            to.sourceResourceId = from.sourceResourceId;
+        }
+    }
+    private boolean meglerValue(int id, TypedValue out, boolean resolveRefs, ResTable.Config cfg) {
+        int flags = 0;
         for (int depth = 0; depth < 20; depth++) {
             ResTable t = table(id);
             ResTable.Entry e = t.find(id, cfg);
             if (e == null) return false;
             out.resourceId = id;
-            out.changingConfigurations = 0;
-            out.assetCookie = (id >>> 24) == 1 ? 1 : 0;
+            flags |= e.specFlags;
+            out.changingConfigurations = android.content.pm.ActivityInfo.activityInfoConfigNativeToJava(flags);
+            out.assetCookie = mResourcesImpl.mAssets.meglerCookie(id >>> 24, e);
             out.sourceResourceId = id;
             if (e.complex()) { out.type = TypedValue.TYPE_NULL; out.data = 0; out.string = null; out.density = e.density; return true; }
             t.value(e, out);
@@ -561,11 +739,32 @@ public class Resources {
         }
         return false;
     }
-    public void getValueForDensity(int id, int density, TypedValue out, boolean resolveRefs) { getValue(id, out, resolveRefs); }
+    /** getValue of the resource as a screen of that density has it (0: this one's): a launcher's larger icon. */
+    public void getValueForDensity(int id, int density, TypedValue out, boolean resolveRefs) {
+        final ResTable.Config cfg = mResourcesImpl.mCfg, other = cfg.withDensity(density);
+        if (cfg == other || megler.SystemColors.has(id)) getValue(id, out, resolveRefs);
+        else if (!meglerValue(id, out, resolveRefs, other)) throw new NotFoundException("Resource ID #0x" + Integer.toHexString(id));
+    }
     public void getValue(String name, TypedValue out, boolean resolveRefs) { int id = getIdentifier(name, "string", null); getValue(id, out, resolveRefs); }
 
+    /** The styles whose parents are being looked up, the last one first (meglerBag). */
+    private static final class Under {
+        final int id;
+        final Under up;
+        Under(int id, Under up) { this.id = id; this.up = up; }
+        static boolean has(Under u, int id) {
+            for (; u != null; u = u.up) if (u.id == id) return true;
+            return false;
+        }
+    }
     /** A bag (style, array, plurals, attr): its items with parents' first; null when the id is not a bag. */
-    public Bag meglerBag(int id) {
+    public Bag meglerBag(int id) { return meglerBag(id, null); }
+    /*
+     * An app's styles may be each other's parents in a ring: aapt2 makes them without a word. Android's AssetManager2 takes a
+     * parent it is already under for none, so each has the items of all, and so here. Deezer's artist page has such styles;
+     * it was not opened, after some thousand calls of this one ("stack size 3MB", a Lumia 950 XL, 0.1.0.989).
+     */
+    private Bag meglerBag(int id, Under under) {
         if (id == 0) return null;
         HashMap<Integer, Bag> cache = bagCache();
         Bag cached = cache.get(id);
@@ -574,24 +773,28 @@ public class Resources {
         ResTable.Entry e = t.find(id, mResourcesImpl.mCfg);
         if (e == null || !e.complex()) return null;
         Bag b = new Bag();
+        b.flags = e.specFlags;
         // (The platform's Theme.DeviceDefault.Settings by night, as Android 10 and later have it: see the top.)
+        final int dark = t == sFramework ? nightDialog(id) : 0;
+        final boolean settings = t == sFramework && id == megler.IR.style.Theme_DeviceDefault_Settings;
+        if (dark != 0 || settings) b.flags |= Configuration.NATIVE_CONFIG_UI_MODE;
         if (t == sFramework && mResourcesImpl.mCfg.night()) {
-            int dark = nightDialog(id);
             if (dark != 0) {
-                b = meglerBag(dark);
+                b = meglerBag(dark, under);
+                b.flags |= Configuration.NATIVE_CONFIG_UI_MODE;
                 cache.put(id, b);
                 return b;
             }
-            if (id == megler.IR.style.Theme_DeviceDefault_Settings) {
+            if (settings) {
                 nightSettings(b);
                 cache.put(id, b);
                 return b;
             }
         }
         int parent = t.bagParent(e);
-        if (parent != 0 && parent != id) {
-            Bag pb = meglerBag(parent);
-            if (pb != null) { for (int i = 0; i < pb.n; i++) b.put(pb.keys[i], pb.types[i], pb.data[i], pb.strings[i], pb.dens[i]); }
+        if (parent != 0 && parent != id && !Under.has(under, parent)) {
+            Bag pb = meglerBag(parent, new Under(id, under));
+            if (pb != null) { b.flags |= pb.flags; for (int i = 0; i < pb.n; i++) b.put(pb.keys[i], pb.types[i], pb.data[i], pb.strings[i], pb.dens[i], pb.of[i]); }
         }
         int n = t.bagCount(e);
         TypedValue v = new TypedValue();
@@ -608,7 +811,9 @@ public class Resources {
                 v.type = TypedValue.TYPE_INT_COLOR_ARGB8;
                 v.string = null;
             }
-            b.put(name, v.type, v.data, v.string, v.density);
+            // (Words are not broken at hyphens unless an app asks: Android's own since Android 10, where Android 9's styles of text views say NORMAL.)
+            if (t == sFramework && name == android.R.attr.hyphenationFrequency) v.data = android.text.Layout.HYPHENATION_FREQUENCY_NONE;
+            b.put(name, v.type, v.data, v.string, v.density, id);
         }
         cache.put(id, b);
         return b;
@@ -620,7 +825,7 @@ public class Resources {
      */
     private void nightSettings(Bag b) {
         Bag pb = meglerBag(megler.IR.style.Theme_DeviceDefault);
-        if (pb != null) for (int i = 0; i < pb.n; i++) b.put(pb.keys[i], pb.types[i], pb.data[i], pb.strings[i], pb.dens[i]);
+        if (pb != null) { b.flags |= pb.flags; for (int i = 0; i < pb.n; i++) b.put(pb.keys[i], pb.types[i], pb.data[i], pb.strings[i], pb.dens[i], pb.of[i]); }
         int ref = TypedValue.TYPE_REFERENCE, bool = TypedValue.TYPE_INT_BOOLEAN, dark = megler.IR.color.primary_dark_device_default_settings;
         b.put(android.R.attr.windowLightStatusBar, bool, 0, null, 0);
         b.put(android.R.attr.navigationBarColor, ref, android.R.color.black, null, 0);
@@ -653,7 +858,11 @@ public class Resources {
     private HashMap<Integer, Bag> bagCache() { ResourcesImpl i = mResourcesImpl; HashMap<Integer, Bag> b = i.mBags; if (b == null) i.mBags = b = new HashMap<>(); return b; }
     /** A bag's items, keyed by attribute (or array index). */
     public static final class Bag {
+        /** What it and the styles it is made of differ by, of a configuration (Configuration.NATIVE_CONFIG_*). */
+        int flags;
         public int n; public int[] keys = new int[8], types = new int[8], data = new int[8], dens = new int[8]; public CharSequence[] strings = new CharSequence[8];
+        /** The style each item is written in (TypedArray.getSourceResourceId). */
+        int[] of = new int[8];
         // Megler: where each key is in the arrays (its index + 1; 0 for an empty place), found by hashing, so that put and
         // indexOf do not walk the arrays. See the top of the file.
         private int[] slots = new int[16];
@@ -667,11 +876,12 @@ public class Resources {
                 h = (h + 1) & mask;
             }
         }
-        void put(int k, int t, int d, CharSequence s, int density) {
+        void put(int k, int t, int d, CharSequence s, int density) { put(k, t, d, s, density, 0); }
+        void put(int k, int t, int d, CharSequence s, int density, int source) {
             int i = find(k);
-            if (i >= 0) { types[i] = t; data[i] = d; strings[i] = s; dens[i] = density; return; }
-            if (n == keys.length) { keys = java.util.Arrays.copyOf(keys, n * 2); types = java.util.Arrays.copyOf(types, n * 2); data = java.util.Arrays.copyOf(data, n * 2); strings = java.util.Arrays.copyOf(strings, n * 2); dens = java.util.Arrays.copyOf(dens, n * 2); }
-            keys[n] = k; types[n] = t; data[n] = d; strings[n] = s; dens[n] = density; n++;
+            if (i >= 0) { types[i] = t; data[i] = d; strings[i] = s; dens[i] = density; of[i] = source; return; }
+            if (n == keys.length) { of = java.util.Arrays.copyOf(of, n * 2); keys = java.util.Arrays.copyOf(keys, n * 2); types = java.util.Arrays.copyOf(types, n * 2); data = java.util.Arrays.copyOf(data, n * 2); strings = java.util.Arrays.copyOf(strings, n * 2); dens = java.util.Arrays.copyOf(dens, n * 2); }
+            keys[n] = k; types[n] = t; data[n] = d; strings[n] = s; dens[n] = density; of[n] = source; n++;
             if (n * 2 <= slots.length) { slots[-i - 1] = n; return; }
             // more than half full: twice the places, every key put in again
             slots = new int[slots.length * 2];
@@ -703,6 +913,11 @@ public class Resources {
             int fromLoader = loaderIdentifier(pkg, type, n);
             if (fromLoader != 0) return fromLoader;
         }
+        // One an app made: what its APKs have, the platform's by its name alone (above) or where none is given.
+        if (mResourcesImpl.mAssets.meglerOwn()) {
+            int id = appTable().identifier(pkg, type, n);
+            return id == 0 && pkg == null ? sFramework.identifier("android", type, n) : id;
+        }
         // addAssetPath can also add a same-package resource archive (GMS's locale-filtered resources).
         // Its partial table must not hide styles and attributes still present in the base APK.
         if (pkg == null || pkg.equals(mResourcesImpl.mAssets.meglerPackageName())) {
@@ -711,6 +926,8 @@ public class Resources {
         }
         ResTable lib = library(pkg);
         if (lib != null) return lib.identifier(pkg, type, n);
+        // (A skin's, or a plugin's of the app's id, added to the app's own: by the name it has.)
+        synchronized (sLock) { for (ResTable t : sAdded) if (t.packages.get(0).name.equals(pkg)) { int of = t.identifier(pkg, type, n); if (of != 0) return of; } }
         int id = appTable().identifier(null, type, n);
         if (id == 0 && (pkg == null || "android".equals(pkg))) id = sFramework.identifier("android", type, n);
         return id;
@@ -754,7 +971,19 @@ public class Resources {
     public CharSequence getQuantityText(int id, int quantity) {
         Bag b = meglerBag(id);
         if (b == null) return textOf(id);
-        int key = quantity == 1 ? 0x01000006 : quantity == 0 ? 0x01000005 : 0x01000004;
+        /*
+         * The form the language has for this number: "1 минута, 2 минуты, 5 минут" are Russian's one, few and many, and Arabic has six. Up to 0.1.0.1046 every language had English's two, and a
+         * Russian app's "5 минут" was its form for fractions, "минуты".
+         */
+        final int key;
+        switch (mResourcesImpl.meglerPlural(quantity)) {
+        case android.icu.text.PluralRules.KEYWORD_ZERO: key = 0x01000005; break;
+        case android.icu.text.PluralRules.KEYWORD_ONE: key = 0x01000006; break;
+        case android.icu.text.PluralRules.KEYWORD_TWO: key = 0x01000007; break;
+        case android.icu.text.PluralRules.KEYWORD_FEW: key = 0x01000008; break;
+        case android.icu.text.PluralRules.KEYWORD_MANY: key = 0x01000009; break;
+        default: key = 0x01000004; break;
+        }
         int i = b.indexOf(key);
         if (i < 0) i = b.indexOf(0x01000004);
         if (i < 0 && b.n > 0) i = 0;
@@ -773,15 +1002,28 @@ public class Resources {
         Bag b = meglerBag(id);
         if (b == null) throw new NotFoundException("Text array resource ID #0x" + Integer.toHexString(id));
         CharSequence[] r = new CharSequence[b.n];
-        for (int i = 0; i < b.n; i++) r[i] = itemText(b, i);
+        for (int i = 0; i < b.n; i++) r[i] = itemString(b, i);
         return r;
+    }
+    /** An array's item where it is a text; null for a number, a colour or @null, as Android's (its getResourceTextArray). */
+    private CharSequence itemString(Bag b, int i) {
+        if (b.types[i] == TypedValue.TYPE_STRING) return b.strings[i];
+        if (b.types[i] != TypedValue.TYPE_REFERENCE || b.data[i] == 0) return null;
+        final TypedValue v = new TypedValue();
+        return meglerValue(b.data[i], v, true) && v.type == TypedValue.TYPE_STRING ? v.string : null;
     }
     public String[] getStringArray(int id) { CharSequence[] t = textArrayOf(id); String[] r = new String[t.length]; for (int i = 0; i < t.length; i++) r[i] = t[i] == null ? null : t[i].toString(); return r; }
     public int[] getIntArray(int id) {
         Bag b = meglerBag(id);
         if (b == null) throw new NotFoundException("Int array resource ID #0x" + Integer.toHexString(id));
         int[] r = new int[b.n];
-        for (int i = 0; i < b.n; i++) { if (b.types[i] == TypedValue.TYPE_REFERENCE) { TypedValue v = value(b.data[i]); r[i] = v.data; } else r[i] = b.data[i]; }
+        // (What is no number is 0.)
+        final TypedValue v = new TypedValue();
+        for (int i = 0; i < b.n; i++) {
+            int type = b.types[i], data = b.data[i];
+            if (type == TypedValue.TYPE_REFERENCE) { if (data == 0 || !meglerValue(data, v, true)) continue; type = v.type; data = v.data; }
+            if (type >= TypedValue.TYPE_FIRST_INT && type <= TypedValue.TYPE_LAST_INT) r[i] = data;
+        }
         return r;
     }
     public TypedArray obtainTypedArray(int id) {
@@ -833,6 +1075,7 @@ public class Resources {
         try {
             XmlResourceParser p = meglerXml(file, (v.resourceId != 0 ? v.resourceId : id));
             c = megler.ResInflate.colorStateList(this, p, theme);
+            c.meglerChanges(v.changingConfigurations);
         } catch (Exception e) {
             throw new NotFoundException("File " + file + " from color state list resource ID #0x" + Integer.toHexString(id), e);
         }
@@ -844,16 +1087,37 @@ public class Resources {
     @Deprecated public Drawable getDrawable(int id) { return getDrawable(id, null); }
     public Drawable getDrawable(int id, Theme theme) { return getDrawableForDensity(id, 0, theme); }
     @Deprecated public Drawable getDrawableForDensity(int id, int density) { return getDrawableForDensity(id, density, null); }
+    /** The picture a screen of that density has (0: this one's), as large as it would be there: a launcher's icon for a larger place. */
     public Drawable getDrawableForDensity(int id, int density, Theme theme) {
         TypedValue v = new TypedValue();
-        getValue(id, v, true);
-        return loadDrawable(v, id, theme);
+        getValueForDensity(id, density, v, true);
+        return loadDrawable(v, id, density, theme);
     }
-    /** A drawable value: a colour, an image file, or a drawable XML file. */
-    public Drawable loadDrawable(TypedValue v, int id, Theme theme) {
+    /** A drawable value: a colour, an image file, or a drawable XML file; all that come from one resource have one constant state (Drawable.Same). */
+    public Drawable loadDrawable(TypedValue v, int id, Theme theme) { return loadDrawable(v, id, 0, theme); }
+    /** As that, of the value a screen of `density` has (getValueForDensity), as Android's ResourcesImpl: that density is taken for this screen's, and the picture not scaled to this one's. */
+    public Drawable loadDrawable(TypedValue v, int id, int density, Theme theme) {
+        final int own = mResourcesImpl.mMetrics.densityDpi;
+        final boolean kept = density == 0 || v.density == own;
+        if (density > 0 && v.density > 0 && v.density != TypedValue.DENSITY_NONE) v.density = v.density == density ? own : v.density * own / density;
+        final Drawable d = meglerLoadDrawable(v, id, density, kept, theme);
+        final int from = v.resourceId != 0 ? v.resourceId : id;
+        if (d == null || from == 0 || !kept) return d;
+        final android.util.SparseArray<java.lang.ref.WeakReference<Drawable.Same>> all = mResourcesImpl.mMeglerSame;
+        synchronized (all) {
+            final java.lang.ref.WeakReference<Drawable.Same> was = all.get(from);
+            Drawable.Same same = was == null ? null : was.get();
+            if (same == null) all.put(from, new java.lang.ref.WeakReference<>(same = new Drawable.Same()));
+            d.meglerSame(same);
+        }
+        return d;
+    }
+    private Drawable meglerLoadDrawable(TypedValue v, int id, int density, boolean kept, Theme theme) {
         if (v.type >= TypedValue.TYPE_FIRST_COLOR_INT && v.type <= TypedValue.TYPE_LAST_COLOR_INT) {
             Drawable p = meglerPreloaded(ResourcesImpl.sPreloadedColorDrawables, v.data, theme);
-            return p != null ? p : new android.graphics.drawable.ColorDrawable(v.data);
+            if (p == null) p = new android.graphics.drawable.ColorDrawable(v.data);
+            if (v.changingConfigurations != -1) p.setChangingConfigurations(v.changingConfigurations);
+            return p;
         }
         if (v.type == TypedValue.TYPE_ATTRIBUTE && theme != null) { TypedValue r = new TypedValue(); if (theme.resolveAttribute(v.data, r, true)) return loadDrawable(r, r.resourceId, theme); }
         if (v.type != TypedValue.TYPE_STRING || v.string == null) {
@@ -862,30 +1126,43 @@ public class Resources {
         }
         int rid = v.resourceId != 0 ? v.resourceId : id;
         HashMap<Integer, Drawable.ConstantState> cache = mResourcesImpl.mDrawableCache;
-        Drawable.ConstantState cs = cache.get(rid);
+        Drawable.ConstantState cs = kept ? cache.get(rid) : null;
         if (cs != null) return cs.newDrawable(this, theme);
         android.util.LongSparseArray<Drawable.ConstantState>[] preloaded = ResourcesImpl.sPreloadedDrawables;
         int dir = mResourcesImpl.mConfiguration.getLayoutDirection();
-        if (preloaded != null && dir >= 0 && dir < preloaded.length) {
+        if (kept && preloaded != null && dir >= 0 && dir < preloaded.length) {
             Drawable p = meglerPreloaded(preloaded[dir], (((long) v.assetCookie) << 32) | v.data, theme);
             if (p != null) return p;
         }
         String file = v.string.toString();
         Drawable d;
         try {
-            if (file.endsWith(".xml")) {
-                d = megler.ResInflate.drawable(this, meglerXml(file, rid), theme);
+            if (file.endsWith(".xml") && "color".equals(table(rid).typeName(rid))) d = ofColours(v, rid, file, theme);
+            else if (file.endsWith(".xml")) {
+                final XmlResourceParser p = meglerXml(file, rid);
+                // (What it names is of that density too: the layers of an icon.)
+                ((XmlBlock.Parser) p).meglerDensity = density;
+                d = megler.ResInflate.drawable(this, p, theme);
                 if (theme != null && rid >>> 24 == 0x7f && mResourcesImpl.mCfg.night() && "com.android.settings".equals(mResourcesImpl.mAssets.meglerPackageName())) nightIcon(d, theme);
             }
             else d = megler.ResInflate.image(this, meglerFile(file, rid), file, v.density);
         } catch (NotFoundException e) { throw e; }
-        catch (Exception e) {
+        // (One that names itself, too.)
+        catch (Exception | StackOverflowError e) {
             NotFoundException n = new NotFoundException("File " + file + " from drawable resource ID #0x" + Integer.toHexString(id));
             n.initCause(e);
             throw n;
         }
-        if (d != null && !file.endsWith(".xml")) { Drawable.ConstantState s = d.getConstantState(); if (s != null) cache.put(rid, s); }
+        if (d != null && v.changingConfigurations != -1) d.setChangingConfigurations(d.getChangingConfigurations() | v.changingConfigurations);
+        if (d != null && kept && !file.endsWith(".xml")) { Drawable.ConstantState s = d.getConstantState(); if (s != null) cache.put(rid, s); }
         return d;
+    }
+    /** A colour's file as a drawable -- android:background="@color/..." of a list of colours --: one that shows its colour for the state (since Android 10); one of another kind of file as that is. */
+    private Drawable ofColours(TypedValue v, int id, String file, Theme theme) {
+        try { return new android.graphics.drawable.ColorStateListDrawable(loadColorStateList(v, id, theme)); }
+        catch (NotFoundException e) {
+            try { return megler.ResInflate.drawable(this, meglerXml(file, id), theme); } catch (Exception other) { throw e; }
+        }
     }
     /* Android's own Settings by night: see the top. (The arrow of a screen's "Advanced" is one, of black at 54 %, a light theme's icons: a tint only
        weakens a path, so its is stronger by what the path is weaker. An icon the app gives a tint of its own keeps that.
@@ -922,7 +1199,9 @@ public class Resources {
     public Drawable meglerInflateDrawable(org.xmlpull.v1.XmlPullParser p, Theme t) throws org.xmlpull.v1.XmlPullParserException, java.io.IOException {
         return megler.ResInflate.drawable(this, p, t);
     }
-    public android.graphics.Movie getMovie(int id) { return null; }
+    public android.graphics.Movie getMovie(int id) {
+        try (java.io.InputStream in = openRawResource(id)) { return android.graphics.Movie.decodeStream(in); } catch (java.io.IOException e) { return null; }
+    }
 
     // ---- files
     /** The bytes of a file in the APK that holds resource id (res/...). */
@@ -946,10 +1225,32 @@ public class Resources {
         for (int s : mResourcesImpl.mAssets.meglerPackageSplits()) if (megler.Native.apkFileLength(s, path) >= 0) return s;
         return apk;
     }
+    /*
+     * The last few XML files, read and taken apart once, as Android's ResourcesImpl keeps four: the rows of a list are one layout,
+     * inflated for each of them, which was read out of the APK each time.
+     */
+    private XmlBlock xmlBlock(String path, int id) throws org.xmlpull.v1.XmlPullParserException {
+        final ResourcesImpl i = mResourcesImpl;
+        if (i.mLoaders.length != 0) return new XmlBlock(meglerFile(path, id), path);
+        final XmlBlock[] kept = i.mXml;
+        final int apk = apkOf(id);
+        synchronized (kept) {
+            for (int k = 0; k < kept.length; k++) if (kept[k] != null && i.mXmlApk[k] == apk && kept[k].path.equals(path)) return kept[k];
+        }
+        final byte[] file = meglerFile(path, id);
+        final XmlBlock x = new XmlBlock(file, path);
+        if (file.length <= 65536) synchronized (kept) {
+            final int at = i.mXmlAt++ & (kept.length - 1);
+            kept[at] = x;
+            i.mXmlApk[at] = apk;
+        }
+        return x;
+    }
     public XmlResourceParser meglerXml(String path, int id) {
         try {
-            XmlBlock.Parser p = new XmlBlock(meglerFile(path, id), path).newParser();
+            XmlBlock.Parser p = xmlBlock(path, id).newParser();
             p.mRes = this;
+            p.meglerSource = id;
             p.meglerPlatform = (id >>> 24) == 1;
             // (A shared library's XML names its own resources with package 0: the id its resources were given here.)
             if ((id >>> 24) > 1) p.meglerPackageId = id >>> 24;
@@ -969,7 +1270,7 @@ public class Resources {
     public InputStream openRawResource(int id, TypedValue v) {
         getValue(id, v, true);
         if (v.type != TypedValue.TYPE_STRING) throw new NotFoundException("Resource ID #0x" + Integer.toHexString(id) + " is not a file");
-        return new ByteArrayInputStream(meglerFile(v.string.toString(), v.resourceId != 0 ? v.resourceId : id));
+        return new AssetManager.BytesAssetStream(meglerFile(v.string.toString(), v.resourceId != 0 ? v.resourceId : id));
     }
     public AssetFileDescriptor openRawResourceFd(int id) {
         TypedValue v = new TypedValue();
@@ -978,10 +1279,11 @@ public class Resources {
         int apk = fileApk(path, v.resourceId != 0 ? v.resourceId : id);
         long fdoff = megler.Native.apkFileFd(apk, path);
         if (fdoff == -1) throw new NotFoundException("File " + path + " is compressed and cannot be opened as a file descriptor");
-        java.io.FileDescriptor fd = new java.io.FileDescriptor();
-        try { java.lang.reflect.Field f = java.io.FileDescriptor.class.getDeclaredField("descriptor"); f.setAccessible(true); f.setInt(fd, (int) (fdoff >>> 40)); } catch (Exception e) {}
+        java.io.FileDescriptor fd = megler.Fd.made((int) (fdoff >>> 40));
         return new AssetFileDescriptor(path, fd, fdoff & 0xFFFFFFFFFFL, megler.Native.apkFileLength(apk, path));
     }
+    /** A font file of the APK that holds resource id: one however often it is asked for, read when it is needed (megler.FontFace). */
+    public megler.FontFace meglerFont(String file, int id) { return megler.FontFace.ofApk(fileApk(file, id), file, () -> meglerFile(file, id)); }
     public Typeface getFont(int id) {
         HashMap<Integer, Typeface> cache = mResourcesImpl.mFontCache;
         Typeface t = cache.get(id);
@@ -989,8 +1291,15 @@ public class Resources {
         TypedValue v = new TypedValue();
         getValue(id, v, true);
         String file = v.string == null ? "" : v.string.toString();
-        if (file.endsWith(".xml")) t = megler.ResInflate.fontFamily(this, meglerXml(file, id));
-        else t = Typeface.meglerFromData(meglerFile(file, id));
+        if (file.endsWith(".xml")) {
+            t = megler.ResInflate.fontFamily(this, meglerXml(file, id));
+            if (t == null) throw new NotFoundException("Font resource ID #0x" + Integer.toHexString(id) + " could not be retrieved.");
+        } else {
+            final megler.FontFace f = meglerFont(file, id);
+            /* (A family's name in a string: no font of the app's, each time it is asked for.) */
+            if (!f.isFont()) throw new NotFoundException("Font resource ID #0x" + Integer.toHexString(id) + " could not be retrieved.");
+            t = Typeface.meglerFrom(f);
+        }
         cache.put(id, t);
         return t;
     }
@@ -1017,12 +1326,60 @@ public class Resources {
      * themes on several threads, and one copied (setTo) while another thread applied a style to it threw
      * ConcurrentModificationException from HashMap.putAll -- Instagram's main thread ended so at its tab buttons.
      */
+    /*
+     * A theme's values by their attributes' numbers. One that others may see is never changed: a style is put on a copy, which
+     * then takes its place, so that it is read without a lock, and a theme made of another (setTo: a ContextThemeWrapper's,
+     * one for each view with android:theme) has the same one until a style is put on it. It was a ConcurrentHashMap by
+     * Integer, copied item by item, twice: a page of AIDA64's with some thirty texts took an iPhone 4 ten seconds, a quarter
+     * of all it allocated being Integers to look attributes up by.
+     */
+    static final class Attrs {
+        static final Attrs NONE = new Attrs(null, 0);
+        private final int[] keys;
+        final TypedValue[] values;
+        int n;
+        /** What `was` has, with room for `more`. */
+        Attrs(Attrs was, int more) {
+            final int have = was != null ? was.n : 0;
+            int places = 16;
+            while (places < (have + more) * 2) places <<= 1;
+            if (was != null && was.keys.length >= places) { keys = was.keys.clone(); values = was.values.clone(); n = have; return; }
+            keys = new int[places];
+            values = new TypedValue[places];
+            if (have != 0) for (int i = 0; i < was.keys.length; i++) if (was.values[i] != null) put(at(was.keys[i]), was.keys[i], was.values[i]);
+        }
+        /** Where a key is, or the empty place it would take: at most half of them are taken. */
+        int at(int key) {
+            final int mask = keys.length - 1;
+            int h = ((key * 0x9E3779B1) >>> 12) & mask;
+            while (values[h] != null && keys[h] != key) h = (h + 1) & mask;
+            return h;
+        }
+        TypedValue get(int key) { return values[at(key)]; }
+        void put(int at, int key, TypedValue v) {
+            if (values[at] == null) { keys[at] = key; n++; }
+            values[at] = v;
+        }
+    }
+
     public final class Theme {
-        final java.util.concurrent.ConcurrentHashMap<Integer, TypedValue> mAttrs = new java.util.concurrent.ConcurrentHashMap<>();
+        private volatile Attrs mAttrs = Attrs.NONE;
         private int mKey;
         private final java.util.ArrayList<int[]> mApplied = new java.util.ArrayList<>();
         Theme() {}
         public Resources getResources() { return Resources.this; }
+        /* (The same styles put on the same resources in the same order.) */
+        @Override public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof Theme) || ((Theme) o).getResources() != getResources() || ((Theme) o).mKey != mKey) return false;
+            final java.util.ArrayList<int[]> a, b;
+            synchronized (this) { a = new java.util.ArrayList<>(mApplied); }
+            synchronized (o) { b = new java.util.ArrayList<>(((Theme) o).mApplied); }
+            if (a.size() != b.size()) return false;
+            for (int i = 0; i < a.size(); i++) if (!java.util.Arrays.equals(a.get(i), b.get(i))) return false;
+            return true;
+        }
+        @Override public int hashCode() { return mKey; }
         public void applyStyle(int resId, boolean force) {
             if (resId == 0) return;
             Bag b = meglerBag(resId);
@@ -1031,30 +1388,36 @@ public class Resources {
         }
         private void applyBag(int resId, Bag b, boolean force) {
             mApplied.add(new int[] { resId, force ? 1 : 0 });
+            mFlags |= b.flags;
+            final Attrs next = new Attrs(mAttrs, b.n);
             for (int i = 0; i < b.n; i++) {
-                if (!force && mAttrs.containsKey(b.keys[i])) continue;
+                final int at = next.at(b.keys[i]);
+                if (!force && next.values[at] != null) continue;
                 TypedValue v = new TypedValue();
                 v.type = b.types[i]; v.data = b.data[i]; v.string = b.strings[i]; v.density = b.dens[i];
-                mAttrs.put(b.keys[i], v);
+                v.changingConfigurations = b.flags;   /* (as the table has them) */
+                next.put(at, b.keys[i], v);
             }
+            mAttrs = next;
             mKey = mKey * 31 + resId;
         }
         public void setTo(Theme o) {
             if (o == this) return;
-            java.util.HashMap<Integer, TypedValue> attrs;
+            Attrs attrs;
             java.util.ArrayList<int[]> applied;
-            int key;
+            int key, flags;
             synchronized (o) {
-                attrs = new java.util.HashMap<>(o.mAttrs);
+                flags = o.mFlags;
+                attrs = o.mAttrs;
                 applied = new java.util.ArrayList<>(o.mApplied);
                 key = o.mKey;
             }
             synchronized (this) {
-                mAttrs.clear();
-                mAttrs.putAll(attrs);
+                mAttrs = attrs;
                 mApplied.clear();
                 mApplied.addAll(applied);
                 mKey = key;
+                mFlags = flags;
             }
         }
         /**
@@ -1063,15 +1426,18 @@ public class Resources {
          */
         public synchronized void rebase() {
             java.util.ArrayList<int[]> applied = new java.util.ArrayList<>(mApplied);
-            mAttrs.clear();
+            mAttrs = Attrs.NONE;
             mApplied.clear();
             mKey = 0;
+            mFlags = 0;
             for (int[] a : applied) applyStyle(a[0], a[1] != 0);
         }
         @Override public String toString() {
             String probe = System.getenv("TL_RES_PROBE");
-            if (probe != null) for (String x : probe.split(",")) { int id = (int) Long.parseLong(x.replace("0x", ""), 16); ResTable t = table(id); ResTable.Entry e = t.find(id, mResourcesImpl.mCfg); android.util.Log.d("ResProbe", x + ": " + t.meglerDescribe(id) + " table " + (t == sFramework ? "framework" : "app") + " entry " + (e == null ? "null" : "complex=" + e.complex() + " parent=0x" + Integer.toHexString(e.complex() ? t.bagParent(e) : 0) + " count=" + (e.complex() ? t.bagCount(e) : 0)) + " bag " + (meglerBag(id) == null ? "null" : meglerBag(id).n)); } StringBuilder b = new StringBuilder("Theme{"); for (int[] a : mApplied) { Bag g = meglerBag(a[0]); b.append("0x").append(Integer.toHexString(a[0])).append('(').append(g == null ? "missing" : g.n + " attrs").append(") "); } return b.append(mAttrs.size()).append(" attrs}").toString(); }
-        public int getChangingConfigurations() { return 0; }
+            if (probe != null) for (String x : probe.split(",")) { int id = (int) Long.parseLong(x.replace("0x", ""), 16); ResTable t = table(id); ResTable.Entry e = t.find(id, mResourcesImpl.mCfg); android.util.Log.d("ResProbe", x + ": " + t.meglerDescribe(id) + " table " + (t == sFramework ? "framework" : "app") + " entry " + (e == null ? "null" : "complex=" + e.complex() + " parent=0x" + Integer.toHexString(e.complex() ? t.bagParent(e) : 0) + " count=" + (e.complex() ? t.bagCount(e) : 0)) + " bag " + (meglerBag(id) == null ? "null" : meglerBag(id).n)); } StringBuilder b = new StringBuilder("Theme{"); for (int[] a : mApplied) { Bag g = meglerBag(a[0]); b.append("0x").append(Integer.toHexString(a[0])).append('(').append(g == null ? "missing" : g.n + " attrs").append(") "); } return b.append(mAttrs.n).append(" attrs}").toString(); }
+        /** What the styles in it differ by (Configuration.NATIVE_CONFIG_*). */
+        private int mFlags;
+        public int getChangingConfigurations() { return android.content.pm.ActivityInfo.activityInfoConfigNativeToJava(mFlags); }
         public int[] getAttributeResolutionStack(int defStyleAttr, int defStyleRes, int explicitStyleRes) { return new int[0]; }
         public int getExplicitStyle(android.util.AttributeSet set) { return set == null ? 0 : set.getStyleAttribute(); }
         public void dump(int priority, String tag, String prefix) {}
@@ -1079,14 +1445,19 @@ public class Resources {
         public int meglerKey() { return mKey; }
         /** The attribute's value in this theme, attributes followed, and references when resolveRefs. */
         public boolean resolveAttribute(int attr, TypedValue out, boolean resolveRefs) {
-            TypedValue v = mAttrs.get(attr);
-            for (int depth = 0; v != null && v.type == TypedValue.TYPE_ATTRIBUTE && depth < 20; depth++) v = mAttrs.get(v.data);
+            final Attrs own = mAttrs;
+            TypedValue v = own.get(attr);
+            int flags = v != null ? v.changingConfigurations : 0;
+            for (int depth = 0; v != null && v.type == TypedValue.TYPE_ATTRIBUTE && depth < 20; depth++) { v = own.get(v.data); if (v != null) flags |= v.changingConfigurations; }
             if (v == null || v.type == TypedValue.TYPE_ATTRIBUTE) return false;    /* (a chain with no end: unresolved, as Android has it) */
             out.setTo(v);
             out.resourceId = 0;
+            flags = android.content.pm.ActivityInfo.activityInfoConfigNativeToJava(flags);
+            out.changingConfigurations = flags;
             if (resolveRefs && out.type == TypedValue.TYPE_REFERENCE && out.data != 0) {
                 int ref = out.data;
                 if (meglerValue(ref, out, true)) {
+                    out.changingConfigurations |= flags;
                     if (out.type == TypedValue.TYPE_NULL) { out.type = TypedValue.TYPE_REFERENCE; out.data = ref; out.resourceId = ref; }
                 } else { out.type = TypedValue.TYPE_REFERENCE; out.data = ref; out.resourceId = ref; }
             } else if (out.type == TypedValue.TYPE_REFERENCE) out.resourceId = out.data;
@@ -1119,10 +1490,13 @@ public class Resources {
             if (defStyle == null && defStyleRes != 0) defStyle = meglerBag(defStyleRes);
             // the XML's attributes by resource id
             int[] xmlIdx = null;
-            if (set != null) {
-                int n = set.getAttributeCount();
-                xmlIdx = new int[attrs.length];
-                java.util.Arrays.fill(xmlIdx, -1);
+            final int n = set != null ? set.getAttributeCount() : 0;
+            if (n > 0) {
+                // (The parser's own array, one for all that is asked of it; attributes asked for in rising order, as aapt writes
+                // a styleable, are looked for by halving: a view asks for a hundred, of which its tag has five.)
+                xmlIdx = xp != null ? xp.meglerPlaces(attrs.length) : new int[attrs.length];
+                java.util.Arrays.fill(xmlIdx, 0, attrs.length, -1);
+                final boolean rising = n > 2 && rising(attrs);
                 for (int i = 0; i < n; i++) {
                     int rid = set.getAttributeNameResource(i);
                     if (rid == 0) {
@@ -1130,14 +1504,17 @@ public class Resources {
                         if (xp == null) { String nm = set.getAttributeName(i); int id = nm == null ? 0 : sFramework.identifier("android", "attr", nm); if (id != 0) rid = id; }
                         if (rid == 0) continue;
                     }
+                    if (rising) { final int k = java.util.Arrays.binarySearch(attrs, rid); if (k >= 0) xmlIdx[k] = i; continue; }
                     for (int k = 0; k < attrs.length; k++) if (attrs[k] == rid) { xmlIdx[k] = i; break; }
                 }
             }
-            TypedValue v = new TypedValue();
+            TypedValue v = new TypedValue(), r = null;
+            final Attrs own = mAttrs;
             for (int k = 0; k < attrs.length; k++) {
                 int attr = attrs[k];
                 boolean found = false;
-                v.type = TypedValue.TYPE_NULL; v.data = 0; v.string = null; v.resourceId = 0; v.density = 0;
+                v.type = TypedValue.TYPE_NULL; v.data = 0; v.string = null; v.resourceId = 0; v.density = 0; v.sourceResourceId = 0;
+                int flags = 0;
                 if (xmlIdx != null && xmlIdx[k] >= 0) {
                     int i = xmlIdx[k];
                     if (xp != null) xp.getAttributeTypedValue(i, v);
@@ -1147,25 +1524,27 @@ public class Resources {
                     // colour, as its styles' and values' references do (meglerBag, meglerValue); the platform's own XML
                     // means Android 9's resource under the number.)
                     if (xp != null && !xp.meglerPlatform && v.type == TypedValue.TYPE_REFERENCE && megler.SystemColors.has(v.data)) systemColor(v.data, v);
+                    if (xp != null) v.sourceResourceId = xp.meglerSource;
                     found = true;
                 }
-                if (!found && xmlStyle != null) { int i = xmlStyle.indexOf(attr); if (i >= 0) { fromBag(xmlStyle, i, v); found = true; } }
-                if (!found && defStyle != null) { int i = defStyle.indexOf(attr); if (i >= 0) { fromBag(defStyle, i, v); found = true; } }
+                if (!found && xmlStyle != null) { int i = xmlStyle.indexOf(attr); if (i >= 0) { fromBag(xmlStyle, i, v); flags = xmlStyle.flags; found = true; } }
+                if (!found && defStyle != null) { int i = defStyle.indexOf(attr); if (i >= 0) { fromBag(defStyle, i, v); flags = defStyle.flags; found = true; } }
                 boolean fromTheme = false;
-                if (!found && useTheme) { TypedValue tv = mAttrs.get(attr); if (tv != null) { v.setTo(tv); found = true; fromTheme = true; } }
+                if (!found && useTheme) { TypedValue tv = own.get(attr); if (tv != null) { v.setTo(tv); flags = tv.changingConfigurations; found = true; fromTheme = true; } }
                 if (!found) continue;
                 // ?attr: from this theme, through attributes that name others up to twenty deep, as Theme::GetAttribute.
                 if (v.type == TypedValue.TYPE_ATTRIBUTE) {
                     int named = v.data, at = named;
                     TypedValue tv = null;
                     for (int depth = 0; useTheme && depth <= 20; depth++) {
-                        tv = mAttrs.get(at);
+                        tv = own.get(at);
                         if (tv == null || tv.type != TypedValue.TYPE_ATTRIBUTE) break;
                         at = tv.data;
                         tv = null;
                     }
                     if (tv != null && (tv.type != TypedValue.TYPE_NULL || tv.data == TypedValue.DATA_NULL_EMPTY)) {
                         v.setTo(tv);
+                        flags |= tv.changingConfigurations;
                     } else if (fromTheme) {
                         continue;
                     } else {
@@ -1178,6 +1557,7 @@ public class Resources {
                         v.string = null;
                         v.resourceId = 0;
                         a.set(k, v);
+                        a.meglerFlags |= flags;
                         continue;
                     }
                 }
@@ -1187,8 +1567,9 @@ public class Resources {
                 // @ref: to a simple value; references to files or bags stay references (with their file path when it is a file)
                 if (v.type == TypedValue.TYPE_REFERENCE && v.data != 0) {
                     int ref = v.data;
-                    TypedValue r = new TypedValue();
+                    if (r == null) r = new TypedValue();
                     if (meglerValue(ref, r, true)) {
+                        flags |= android.content.pm.ActivityInfo.activityInfoConfigJavaToNative(r.changingConfigurations);
                         if (r.type == TypedValue.TYPE_NULL) { v.resourceId = ref; }
                         else if (r.type == TypedValue.TYPE_ATTRIBUTE && useTheme) { TypedValue t2 = new TypedValue(); if (resolveAttribute(r.data, t2, true)) { v.setTo(t2); v.resourceId = t2.resourceId != 0 ? t2.resourceId : ref; } }
                         else { v.setTo(r); v.resourceId = r.resourceId != 0 ? r.resourceId : ref; }
@@ -1199,11 +1580,14 @@ public class Resources {
                 // no and no resource id is told. Left a reference with the colour's id, it sent AppCompat to getXml of the colour.
                 if (v.type == TypedValue.TYPE_REFERENCE && v.data == 0) continue;
                 a.set(k, v);
+                a.meglerFlags |= flags;
             }
             if (xp != null) a.mXml = xp;
             return a;
         }
-        private void fromBag(Bag b, int i, TypedValue v) { v.type = b.types[i]; v.data = b.data[i]; v.string = b.strings[i]; v.density = b.dens[i]; v.resourceId = 0; }
+        /** Each greater than the one before it. */
+        private boolean rising(int[] a) { for (int i = 1; i < a.length; i++) if (a[i] <= a[i - 1]) return false; return true; }
+        private void fromBag(Bag b, int i, TypedValue v) { v.type = b.types[i]; v.data = b.data[i]; v.string = b.strings[i]; v.density = b.dens[i]; v.resourceId = 0; v.sourceResourceId = b.of[i]; }
         // ---- generated by tools/compat/fillmembers.py (Theme): the platform's members this class does not write (signatures only)
         public void encode(android.view.ViewHierarchyEncoder p0) {}
         public int[] getAllAttributes() { return null; }
@@ -1213,14 +1597,22 @@ public class Resources {
     }
     // ---- generated by tools/compat/fillmembers.py: the platform's members this class does not write (signatures only)
     public static void dumpHistory(java.io.PrintWriter p0, java.lang.String p1) {}
-    public static int getAttributeSetSourceResId(android.util.AttributeSet p0) { return 0; }
-    public static android.content.res.TypedArray obtainAttributes(android.content.res.Resources p0, android.content.res.Resources.Theme p1, android.util.AttributeSet p2, int[] p3) { return null; }
+    /** The layout, or another XML resource, an AttributeSet is read of; 0 where it is of none. */
+    public static int getAttributeSetSourceResId(android.util.AttributeSet set) { return set instanceof XmlBlock.Parser ? ((XmlBlock.Parser) set).meglerSource : 0; }
+    public static android.content.res.TypedArray obtainAttributes(android.content.res.Resources r, android.content.res.Resources.Theme theme, android.util.AttributeSet set, int[] attrs) {
+        return theme == null ? r.obtainAttributes(set, attrs) : theme.obtainStyledAttributes(set, attrs, 0, 0);
+    }
     public static void preloadResources() {}
     public static void registerResourcePaths(java.lang.String p0, android.content.pm.ApplicationInfo p1) {}
     public static void resetPreloadDrawableStateCache() {}
-    public static boolean resourceHasPackage(int p0) { return false; }
-    public static int selectDefaultTheme(int p0, int p1) { return 0; }
-    public static int selectSystemTheme(int p0, int p1, int p2, int p3, int p4, int p5) { return 0; }
+    public static boolean resourceHasPackage(int id) { return (id >>> 24) != 0; }
+    /** The theme of one who names none, by the API level it is made for. */
+    public static int selectDefaultTheme(int theme, int targetSdk) {
+        return selectSystemTheme(theme, targetSdk, android.R.style.Theme, android.R.style.Theme_Holo, android.R.style.Theme_DeviceDefault, android.R.style.Theme_DeviceDefault_Light_DarkActionBar);
+    }
+    public static int selectSystemTheme(int theme, int targetSdk, int orig, int holo, int dark, int deviceDefault) {
+        return theme != 0 ? theme : targetSdk < 11 ? orig : targetSdk < 14 ? holo : targetSdk < 10000 /* CUR_DEVELOPMENT */ ? dark : deviceDefault;
+    }
     public int applyConfigChanges(android.content.res.Configuration p0) { return 0; }
     public void dump(java.io.PrintWriter p0, java.lang.String p1) {}
     public void finishPreloading() {}
@@ -1238,8 +1630,29 @@ public class Resources {
     }
     public boolean hasOverrideDisplayAdjustments() { return false; }
     public android.content.res.XmlResourceParser loadXmlResourceParser(java.lang.String p0, int p1, int p2, java.lang.String p3, boolean p4) { return null; }
-    public void parseBundleExtra(java.lang.String p0, android.util.AttributeSet p1, android.os.Bundle p2) {}
-    public void parseBundleExtras(android.content.res.XmlResourceParser p0, android.os.Bundle p1) {}
+    /** An <extra android:name android:value> into the bundle: a preference's arguments for its fragment, which androidx reads so too. */
+    public void parseBundleExtra(String tagName, android.util.AttributeSet attrs, android.os.Bundle out) throws org.xmlpull.v1.XmlPullParserException {
+        final TypedArray a = obtainAttributes(attrs, new int[] { android.R.attr.name, android.R.attr.value });
+        try {
+            final String name = a.getString(0);
+            if (name == null) throw new org.xmlpull.v1.XmlPullParserException("<" + tagName + "> requires an android:name attribute at " + attrs.getPositionDescription());
+            final TypedValue v = a.peekValue(1);
+            if (v == null) throw new org.xmlpull.v1.XmlPullParserException("<" + tagName + "> requires an android:value or android:resource attribute at " + attrs.getPositionDescription());
+            if (v.type == TypedValue.TYPE_STRING) out.putCharSequence(name, v.coerceToString());
+            else if (v.type == TypedValue.TYPE_INT_BOOLEAN) out.putBoolean(name, v.data != 0);
+            else if (v.type >= TypedValue.TYPE_FIRST_INT && v.type <= TypedValue.TYPE_LAST_INT) out.putInt(name, v.data);
+            else if (v.type == TypedValue.TYPE_FLOAT) out.putFloat(name, v.getFloat());
+            else throw new org.xmlpull.v1.XmlPullParserException("<" + tagName + "> only supports string, integer, float, color, and boolean at " + attrs.getPositionDescription());
+        } finally { a.recycle(); }
+    }
+    public void parseBundleExtras(XmlResourceParser parser, android.os.Bundle out) throws org.xmlpull.v1.XmlPullParserException, java.io.IOException {
+        final int outer = parser.getDepth();
+        for (int type; (type = parser.next()) != XmlResourceParser.END_DOCUMENT && (type != XmlResourceParser.END_TAG || parser.getDepth() > outer); ) {
+            if (type != XmlResourceParser.START_TAG) continue;
+            if ("extra".equals(parser.getName())) parseBundleExtra("extra", parser, out);
+            for (final int in = parser.getDepth(); (type = parser.next()) != XmlResourceParser.END_DOCUMENT && (type != XmlResourceParser.END_TAG || parser.getDepth() > in); ) { }
+        }
+    }
     public void preloadFonts(int p0) {}
     public void setCallbacks(android.content.res.Resources.UpdateCallbacks p0) {}
     public void setLocaleConfig(android.app.LocaleConfig p0) {}

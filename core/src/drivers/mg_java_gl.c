@@ -41,7 +41,7 @@ enum {
 
 enum {
     EGL_NONE = 0x3038, EGL_WIDTH = 0x3057, EGL_HEIGHT = 0x3056, EGL_CONTEXT_CLIENT_VERSION = 0x3098, EGL_RENDERABLE_TYPE = 0x3040,
-    EGL_SURFACE_TYPE = 0x3033, EGL_PBUFFER_BIT = 1, EGL_OPENGL_ES2_BIT = 4, EGL_OPENGL_ES3_BIT = 0x40, EGL_RED_SIZE = 0x3024,
+    EGL_SURFACE_TYPE = 0x3033, EGL_PBUFFER_BIT = 1, EGL_WINDOW_BIT = 4, EGL_OPENGL_ES2_BIT = 4, EGL_OPENGL_ES3_BIT = 0x40, EGL_RED_SIZE = 0x3024,
     EGL_GREEN_SIZE = 0x3023, EGL_BLUE_SIZE = 0x3022, EGL_ALPHA_SIZE = 0x3021, EGL_DEPTH_SIZE = 0x3025, EGL_STENCIL_SIZE = 0x3026,
     EGL_EXTENSIONS = 0x3055, EGL_SUCCESS = 0x3000, EGL_CONTEXT_LOST = 0x300E,
 #else
@@ -53,7 +53,7 @@ enum {
 
 enum {
     EGL_NONE = 0x3038, EGL_WIDTH = 0x3057, EGL_HEIGHT = 0x3056, EGL_CONTEXT_CLIENT_VERSION = 0x3098, EGL_RENDERABLE_TYPE = 0x3040,
-    EGL_SURFACE_TYPE = 0x3033, EGL_PBUFFER_BIT = 1, EGL_OPENGL_ES2_BIT = 4, EGL_OPENGL_ES3_BIT = 0x40, EGL_RED_SIZE = 0x3024,
+    EGL_SURFACE_TYPE = 0x3033, EGL_PBUFFER_BIT = 1, EGL_WINDOW_BIT = 4, EGL_OPENGL_ES2_BIT = 4, EGL_OPENGL_ES3_BIT = 0x40, EGL_RED_SIZE = 0x3024,
     EGL_GREEN_SIZE = 0x3023, EGL_BLUE_SIZE = 0x3022, EGL_ALPHA_SIZE = 0x3021, EGL_DEPTH_SIZE = 0x3025, EGL_STENCIL_SIZE = 0x3026,
     EGL_EXTENSIONS = 0x3055, EGL_SUCCESS = 0x3000, EGL_BAD_ALLOC = 0x3003, EGL_BAD_ATTRIBUTE = 0x3004, EGL_BAD_CONFIG = 0x3005,
     EGL_BAD_MATCH = 0x3009, EGL_BAD_SURFACE = 0x300D, EGL_CONTEXT_LOST = 0x300E, EGL_LOSE_CONTEXT_ON_RESET = 0x31BF,
@@ -484,6 +484,12 @@ static struct {
     u32 (*destroy_surface)(EGLDisplay, EGLSurface);
     u32 (*make_current)(EGLDisplay, EGLSurface, EGLSurface, EGLContext);
     EGLint (*get_error)(void);
+    /* The host's own, for a window the shell gives (megler_gfx_host.gl_window). */
+    EGLSurface (*create_window)(EGLDisplay, EGLConfig, void *, const EGLint *);
+    EGLSurface (*create_pixmap)(EGLDisplay, EGLConfig, void *, const EGLint *);
+    u32 (*swap)(EGLDisplay, EGLSurface);
+    u32 (*swap_interval)(EGLDisplay, EGLint);
+    u32 (*config_attrib)(EGLDisplay, EGLConfig, EGLint, EGLint *);
     /* A pbuffer's Direct3D texture as a DXGI shared handle, for a shell that composes the window (megler_gfx_host.gl_frame). */
     u32 (*query_pointer)(EGLDisplay, EGLSurface, EGLint, void **);
     bool share;
@@ -496,11 +502,11 @@ static struct {
     EGLint (*client_wait)(EGLDisplay, void *, EGLint, u64);
     u32 (*destroy_sync)(EGLDisplay, void *);
     bool fences;
-} E = { MG_LOCK_INIT, 0, NULL, NULL, false, false, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, false, NULL, NULL, NULL, NULL, NULL, false };
+} E = { MG_LOCK_INIT, 0, NULL, NULL, false, false, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, false, NULL, NULL, NULL, NULL, NULL, false };
 #else
     mg_egl_native_fences sync;
     bool fences;
-} E = { MG_LOCK_INIT, 0, NULL, NULL, false, false, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, false, NULL, NULL, { NULL, NULL, NULL }, false };
+} E = { MG_LOCK_INIT, 0, NULL, NULL, false, false, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, false, NULL, NULL, { NULL, NULL, NULL }, false };
 #endif
 
 enum { EGL_D3D_TEXTURE_2D_SHARE_HANDLE_ANGLE = 0x3200 };
@@ -536,6 +542,11 @@ static bool egl_ready(void)
         E.destroy_surface = (u32(*)(EGLDisplay, EGLSurface))mg_egl_host("eglDestroySurface");
         E.make_current = (u32(*)(EGLDisplay, EGLSurface, EGLSurface, EGLContext))mg_egl_host("eglMakeCurrent");
         E.get_error = (EGLint(*)(void))mg_egl_host("eglGetError");
+        E.create_window = (EGLSurface(*)(EGLDisplay, EGLConfig, void *, const EGLint *))mg_egl_host_native("eglCreateWindowSurface");
+        E.create_pixmap = (EGLSurface(*)(EGLDisplay, EGLConfig, void *, const EGLint *))mg_egl_host_native("eglCreatePixmapSurface");
+        E.swap = (u32(*)(EGLDisplay, EGLSurface))mg_egl_host_native("eglSwapBuffers");
+        E.swap_interval = (u32(*)(EGLDisplay, EGLint))mg_egl_host_native("eglSwapInterval");
+        E.config_attrib = (u32(*)(EGLDisplay, EGLConfig, EGLint, EGLint *))mg_egl_host_native("eglGetConfigAttrib");
         ok = get_display && E.initialize && E.choose && E.create_context && E.destroy_context && E.create_pbuffer && E.destroy_surface && E.make_current
              && E.get_error;
         E.display = ok ? get_display(NULL) : NULL;
@@ -686,6 +697,11 @@ typedef struct gl_surf {
     u64 due;                           /* when the next swap may return */
     void *share;                       /* its texture's DXGI shared handle, asked for at its first swap; NULL: none */
     void *mutex;                       /* the texture's keyed mutex, which ANGLE's device holds but while the shell copies a frame */
+    void *window;                      /* the shell's window it draws into (megler_gfx_host.gl_window); NULL: a pbuffer */
+    void *memory;                      /* the shell's picture it draws on (megler_gfx_host.gl_memory), whose memory has the frame; NULL: a pbuffer */
+    const u8 *memory_px;
+    int memory_stride;
+    bool memory_opaque;                /* its configuration has no alpha: the fourth byte is none */
 #if MG_MOBILE_GRAPHICS
     bool share_asked;
     u32 swaps;
@@ -721,34 +737,49 @@ static void layer_attach(struct layer *l);
 static void layer_detach(struct layer *l);
 static void layer_unused(struct layer *l);
 
-/* A pbuffer made with the first of `configs` EGL makes one with (the one configuration of the app's Java, or native code's). */
-static gl_surf *surf_new_with(int width, int height, struct layer *l, void *const *configs, int count)
+static EGLSurface own_window(struct layer *l, EGLConfig config, int width, int height, void **window, bool *refused);
+static void own_window_gone(void *window);
+static EGLSurface memory_surface(gl_surf *s, EGLConfig config, int width, int height);
+static void memory_gone(void *memory);
+
+/* (`reads`: every frame of it is wanted in memory, a TextureView's or an encoder's.) */
+/* A pbuffer made with the first of `configs` EGL makes one with (the one configuration of the app's Java, or native code's), or a surface on a window of the shell's (own_window). */
+static gl_surf *surf_new_with(int width, int height, struct layer *l, bool reads, void *const *configs, int count)
 {
+    gl_surf in;
     EGLint attribs[] = { EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE };
     gl_surf *s;
     EGLSurface h = NULL;
+    void *window = NULL;
+    bool refused = false;
     int i;
     if (!egl_ready()) return NULL;
     attribs[1] = width > 0 ? width : 1;
     attribs[3] = height > 0 ? height : 1;
-    for (i = 0; i < count && !h; i++) h = E.create_pbuffer(E.display, configs[i], attribs);
+    for (i = 0; i < count && !h; i++) h = own_window(l, configs[i], attribs[1], attribs[3], &window, &refused);
+    memset(&in, 0, sizeof(in));
+    if (!h && !refused && reads)
+        for (i = 0; i < count && !h; i++) h = memory_surface(&in, configs[i], attribs[1], attribs[3]);
+    if (!h && !refused)
+        for (i = 0; i < count && !h; i++) h = E.create_pbuffer(E.display, configs[i], attribs);
     if (!h) {
         mg_warn("java: no %dx%d surface could be made (EGL error 0x%x)", (int)attribs[1], (int)attribs[3], (unsigned)E.get_error());
         if (l) layer_unused(l);
         return NULL;
     }
     s = (gl_surf *)mg_alloc(sizeof(*s));
-    memset(s, 0, sizeof(*s));
+    *s = in;
     s->handle = h;
     s->config = configs[i - 1];
     s->width = attribs[1];
     s->height = attribs[3];
     s->layer = l;
+    s->window = window;
     if (l) layer_attach(l);
     return s;
 }
 
-static gl_surf *surf_new(int width, int height, struct layer *l) { return surf_new_with(width, height, l, &E.config, 1); }
+static gl_surf *surf_new(int width, int height, struct layer *l) { return surf_new_with(width, height, l, false, &E.config, 1); }
 
 static void ring_drop(gl_surf *s);
 
@@ -758,6 +789,8 @@ static void surf_free(gl_surf *s)
     if (s->layer) layer_detach(s->layer);
     ring_drop(s);
     E.destroy_surface(E.display, s->handle);
+    if (s->window) own_window_gone(s->window);
+    if (s->memory) memory_gone(s->memory);
     free(s->pixels);
     free(s);
 }
@@ -848,6 +881,109 @@ void mg_java_gl_set_shell(const megler_gfx_host *gfx) { g_shell = gfx; }
 
 const megler_gfx_host *mg_java_gl_shell(void) { return g_shell; }
 
+/*
+ * A surface on a window of the shell's own, for a view's frames where the shell gives one (megler_gfx_host.gl_window): the app
+ * draws into what is put on the screen, under the views, and no frame is read back and composed with them in memory -- which on
+ * BlackBerry 10, whose EGL shares no surface's texture, took Chrome 220 to 500 ms a frame on a Leap and 90 to 640 on a user's
+ * Passport, and had every view of its window drawn by the processor from then on. NULL: a pbuffer, as elsewhere: no such shell, a
+ * configuration that makes no windows, the driver refused the first of all, or the window is composed here already. `refused`:
+ * the driver makes such surfaces and not this one (memory): a pbuffer is no help then, the window being the system's to put
+ * together, and whoever asked is told, as on Android. The flag no-gl-window leaves them out.
+ */
+static volatile i32 g_own_windows;     /* 0: none asked for yet; 1: they are made; -1: they are not to be had */
+static int layer_index(const struct layer *l);
+
+static EGLSurface own_window(struct layer *l, EGLConfig config, int width, int height, void **window, bool *refused)
+{
+    const megler_gfx_host *sh = g_shell;
+    EGLint can = 0, red = 8, alpha = 8;
+    EGLSurface h;
+    void *win;
+    if (!l || g_own_windows < 0 || C.shell < 0 || !sh || !sh->gl_window || !sh->gl_window_shown || !sh->gl_window_gone || !sh->gl_place || !sh->present) return NULL;
+    if (!E.create_window || !E.swap || !E.config_attrib) return NULL;
+    if (!g_own_windows && (mg_flag("no-gl-window") || mg_flag("gl-compose-here"))) {
+        g_own_windows = -1;
+        return NULL;
+    }
+    if (!E.config_attrib(E.display, config, EGL_SURFACE_TYPE, &can) || !(can & EGL_WINDOW_BIT)) return NULL;
+    E.config_attrib(E.display, config, EGL_RED_SIZE, &red);
+    E.config_attrib(E.display, config, EGL_ALPHA_SIZE, &alpha);
+    win = sh->gl_window(sh->user, layer_index(l), width, height, red, alpha);
+    if (!win) return NULL;
+    h = E.create_window(E.display, config, win, NULL);
+    if (!h) {
+        mg_warn("java: no %dx%d surface on a window of the shell's (EGL error 0x%x)%s", width, height, (unsigned)E.get_error(),
+                g_own_windows > 0 ? "" : ": OpenGL's frames are read back and composed with the views");
+        sh->gl_window_gone(sh->user, win);
+        if (g_own_windows > 0) *refused = true;
+        else g_own_windows = -1;
+        return NULL;
+    }
+    g_own_windows = 1;
+    *window = win;
+    return h;
+}
+
+static void own_window_gone(void *window)
+{
+    if (g_shell && g_shell->gl_window_gone) g_shell->gl_window_gone(g_shell->user, window);
+}
+
+/*
+ * A surface on a picture of the shell's own, whose memory has each frame once it is drawn (megler_gfx_host.gl_memory): for the frames that are wanted there, where the shell gives one. NULL: a pbuffer, and
+ * glReadPixels. The flag no-gl-memory leaves them out.
+ */
+#define EGL_PIXMAP_BIT 0x0002
+static EGLSurface memory_surface(gl_surf *s, EGLConfig config, int width, int height)
+{
+    const megler_gfx_host *sh = g_shell;
+    static volatile i32 said;
+    EGLint can = 0, red = 0, alpha = 8;
+    const void *px = NULL;
+    void *memory;
+    EGLSurface h;
+    int stride = 0;
+    if (!sh || !sh->gl_memory || !sh->gl_memory_gone || !E.create_pixmap || !E.config_attrib || mg_flag("no-gl-memory")) return NULL;
+    if (!E.config_attrib(E.display, config, EGL_SURFACE_TYPE, &can) || !(can & EGL_PIXMAP_BIT) || !E.config_attrib(E.display, config, EGL_RED_SIZE, &red) || red != 8) return NULL;
+    E.config_attrib(E.display, config, EGL_ALPHA_SIZE, &alpha);
+    memory = sh->gl_memory(sh->user, width, height, alpha, &px, &stride);
+    if (!memory) return NULL;
+    h = px && stride >= width * 4 ? E.create_pixmap(E.display, config, memory, NULL) : NULL;
+    if (!h) {
+        if (!mg_atomic_xchg(&said, 1)) mg_warn("java: no %dx%d surface on a picture of the shell's (EGL error 0x%x): such frames are read back", width, height, (unsigned)E.get_error());
+        sh->gl_memory_gone(sh->user, memory);
+        return NULL;
+    }
+    if (!mg_atomic_xchg(&said, 1)) mg_info("java: OpenGL ES frames for a TextureView or an encoder are drawn on pictures of the shell's, and are in memory then (nothing read back)");
+    s->memory = memory;
+    s->memory_px = (const u8 *)px;
+    s->memory_stride = stride;
+    s->memory_opaque = alpha == 0;
+    return h;
+}
+
+static void memory_gone(void *memory)
+{
+    if (g_shell && g_shell->gl_memory_gone) g_shell->gl_memory_gone(g_shell->user, memory);
+}
+
+/* The frame out of that memory, as read_back leaves one: rows from the bottom, in the order asked for. (Such memory is slow to read a word at a time: a row at once, and then its bytes.) */
+static void memory_frame(const gl_surf *s, bool bgra)
+{
+    const int w = s->width, h = s->height;
+    const u32 all = s->memory_opaque ? 0xff000000u : 0;
+    int y, i;
+    for (y = 0; y < h; y++) {
+        u32 *to = (u32 *)(void *)(s->pixels + (size_t)(h - 1 - y) * (size_t)w * 4);
+        memcpy(to, s->memory_px + (size_t)y * (size_t)s->memory_stride, (size_t)w * 4);
+        if (bgra) {
+            if (all) for (i = 0; i < w; i++) to[i] |= all;
+        } else {
+            for (i = 0; i < w; i++) to[i] = (to[i] & 0xff00ff00u) | (to[i] & 0xffu) << 16 | (to[i] >> 16 & 0xffu) | all;
+        }
+    }
+}
+
 static i32 max_i(i32 a, i32 b) { return a > b ? a : b; }
 static i32 min_i(i32 a, i32 b) { return a < b ? a : b; }
 
@@ -874,6 +1010,11 @@ static void use_window(void)
     C.used = true;
     /* (The flag gl-compose-here: the core composes, as where the shell cannot -- to tell the shell's composing from the rest on a phone.) */
     if (mg_flag("gl-compose-here")) mg_warn("java: the flag gl-compose-here: the window with OpenGL ES views is composed here, the frames read back");
+    else if (g_own_windows > 0) {
+        C.shell = 1;
+        mg_info("java: the app draws with EGL on a view: its frames go into a window of their own, which the system puts together with the views' (nothing read back)");
+        return;
+    }
     else if (g_shell && g_shell->gl_frame && g_shell->gl_place && g_shell->present && E.share) {
         C.shell = 1;
         mg_info("java: the app draws with EGL on a view: from now on its window is composed by the shell, the views over OpenGL's frames, "
@@ -1196,8 +1337,8 @@ static void look_at_views(const void *pixels, int width, int height, int stride,
             }
         l->views_at = now;
         if (n < size)
-            n += (size_t)snprintf(out + n, size - n, "%sjava: trace-surfaces: the views' picture over layer %d at %d,%d %dx%d, alpha (0 the hole): ", n ? "\n" : "", k, (int)l->x, (int)l->y, (int)l->w, (int)l->h);
-        for (i = 0; i < 16 && n < size; i++) n += (size_t)snprintf(out + n, size - n, "%s%02x", i == 0 ? "" : i % 4 ? " " : " / ", l->views_alpha[i]);
+            n += mg_put(out + n, size - n, "%sjava: trace-surfaces: the views' picture over layer %d at %d,%d %dx%d, alpha (0 the hole): ", n ? "\n" : "", k, (int)l->x, (int)l->y, (int)l->w, (int)l->h);
+        for (i = 0; i < 16 && n < size; i++) n += mg_put(out + n, size - n, "%s%02x", i == 0 ? "" : i % 4 ? " " : " / ", l->views_alpha[i]);
     }
 }
 
@@ -1448,10 +1589,10 @@ static void stats_line(const mg_java_gl_stats *a, u64 since, u64 now)
         const layer *l = &C.layers[i];
         if (!l->view) continue;
         if (l->placed)
-            at += (size_t)snprintf(places + at, sizeof(places) - at, "%slayer %d at %d,%d %dx%d%s", at ? ", " : "; ", i, (int)l->x, (int)l->y, (int)l->w, (int)l->h,
-                                   (l->flags & MEGLER_GL_ABOVE) ? " over the views" : "");
+            at += mg_put(places + at, sizeof(places) - at, "%slayer %d at %d,%d %dx%d%s", at ? ", " : "; ", i, (int)l->x, (int)l->y, (int)l->w, (int)l->h,
+                         (l->flags & MEGLER_GL_ABOVE) ? " over the views" : "");
         else
-            at += (size_t)snprintf(places + at, sizeof(places) - at, "%slayer %d nowhere (its view has not been drawn)", at ? ", " : "; ", i);
+            at += mg_put(places + at, sizeof(places) - at, "%slayer %d nowhere (its view has not been drawn)", at ? ", " : "; ", i);
     }
     mg_info("java: OpenGL frames %s%.1f s: %u swaps of window surfaces, %u shown (%.1f a second); a swap's own work %.2f ms on average "
             "(reading back, or finishing where the shell composes, %.2f, composing %.2f, the shell %.2f), the longest %.2f; the window %dx%d, composed %s%s",
@@ -1493,8 +1634,8 @@ static void trace_frame(gl_surf *s, gl_ctx *x, layer *l)
     bgra = x->bgra == 1;
     for (j = 0; j < 4; j++)
         for (i = 0; i < 4; i++)
-            n += (size_t)snprintf(grid + n, sizeof(grid) - n, "%s%08x", i == 0 && j == 0 ? "" : i ? " " : " / ",
-                                  (unsigned)frame_pixel(s->pixels, s->width, grid_x(0, s->width, i), s->height - 1 - grid_y(0, s->height, j), bgra));
+            n += mg_put(grid + n, sizeof(grid) - n, "%s%08x", i == 0 && j == 0 ? "" : i ? " " : " / ",
+                        (unsigned)frame_pixel(s->pixels, s->width, grid_x(0, s->width, i), s->height - 1 - grid_y(0, s->height, j), bgra));
     centre = frame_pixel(s->pixels, s->width, s->width / 2, s->height - 1 - s->height / 2, bgra);
     mg_lock_acquire(&g_window_lock);
     if (!l->placed) {
@@ -1506,8 +1647,8 @@ static void trace_frame(gl_surf *s, gl_ctx *x, layer *l)
         if (!l->views_at) {
             snprintf(where + n, sizeof(where) - n, "; the views over it not looked at yet");
         } else {
-            n += (size_t)snprintf(where + n, sizeof(where) - n, "; the views' alpha over it %.1f s ago: ", (double)(now - l->views_at) / 1e9);
-            for (i = 0; i < 16 && n < sizeof(where); i++) n += (size_t)snprintf(where + n, sizeof(where) - n, "%s%02x", i == 0 ? "" : i % 4 ? " " : " / ", l->views_alpha[i]);
+            n += mg_put(where + n, sizeof(where) - n, "; the views' alpha over it %.1f s ago: ", (double)(now - l->views_at) / 1e9);
+            for (i = 0; i < 16 && n < sizeof(where); i++) n += mg_put(where + n, sizeof(where) - n, "%s%02x", i == 0 ? "" : i % 4 ? " " : " / ", l->views_alpha[i]);
         }
     }
     mg_lock_release(&g_window_lock);
@@ -1646,8 +1787,16 @@ static bool read_back(gl_surf *s, gl_ctx *x)
     }
     if (s->pixels_size < need) {
         free(s->pixels);
-        s->pixels = (u8 *)mg_alloc(need);
-        s->pixels_size = need;
+        s->pixels = (u8 *)mg_try_alloc(need);
+        s->pixels_size = s->pixels ? need : 0;
+        if (!s->pixels) return false; /* (no room: this frame is not read back) */
+    }
+    if (s->memory) {
+        void (*finish)(void) = FN(void (*)(void), F_FINISH, "glFinish");
+        if (!finish) return false;
+        finish();
+        memory_frame(s, x->bgra != 0);
+        return true;
     }
     if (x->version >= 2 && bind_fb) {
         get(x->version >= 3 ? GL_READ_FRAMEBUFFER_BINDING : GL_FRAMEBUFFER_BINDING, &fb);
@@ -2064,6 +2213,42 @@ static bool shell_frame(gl_surf *s, layer *l, bool *shown, u64 *finished)
     return taken;
 }
 
+/* A swap of a surface on a window of the shell's (own_window): the system shows it, and the shell is told that there is a frame. The swap waits for no refresh of the screen (it is paced as every other). */
+static bool own_window_swap(gl_surf *s, layer *l, u64 t0)
+{
+    bool active;
+    u64 t1;
+    if (s->swaps == 1 && E.swap_interval) E.swap_interval(E.display, 0);
+    if (!E.swap(E.display, s->handle)) {
+        static volatile i32 said;
+        t_error = E.get_error();
+        if (mg_atomic_add(&said, 1) <= 5) mg_warn("java: a swap of a surface on a window of the shell's was refused (EGL error 0x%x)", (unsigned)t_error);
+        return false;
+    }
+    mg_lock_acquire(&g_window_lock);
+    active = l->active;
+    mg_lock_release(&g_window_lock);
+    if (active) g_shell->gl_window_shown(g_shell->user, layer_index(l), s->window);
+    t1 = mg_time_monotonic_ns();
+    mg_lock_acquire(&g_window_lock);
+    C.stats.swaps++;
+    C.stats.show_ns += t1 - t0;
+    if (active) C.stats.shown++;
+    if (t1 - t0 > C.stats.longest_ns) C.stats.longest_ns = t1 - t0;
+    if (!C.window_started) {
+        C.first_swap = C.window_started = t0;
+        C.window = C.stats;
+    } else if (t1 - C.window_started >= 5000000000ull) {
+        stats_line(&C.window, C.window_started, t1);
+        C.window = C.stats;
+        C.window_started = t1;
+    }
+    mg_lock_release(&g_window_lock);
+    if (active) mg_run_count_frame();
+    pace(s);
+    return true;
+}
+
 /*
  * A swap: a window surface's frame handed to the shell, which composes the window (shell_frame), or read back, composed
  * under the views here and shown; and the swap paced. A pbuffer's swap does nothing, as on Android. The thread is the one
@@ -2105,6 +2290,7 @@ static bool swap(gl_surf *s, gl_ctx *x)
     if (!l) return true;
     t0 = mg_time_monotonic_ns();
     s->swaps++;
+    if (s->window) return own_window_swap(s, l, t0);
     if (trace_surfaces() && t0 - s->traced_at >= TRACE_EVERY) {
         s->traced_at = t0;
         trace_frame(s, x, l);
@@ -2231,6 +2417,9 @@ N(EN_destroyContext) { ctx_free(ctx_arg(c, 0)); }
 /* createSurface(int width, int height): a pbuffer of the app's own, which nothing shows. */
 N(EN_createSurface) { c->ret.j = (i64)(mg_addr)surf_new(c->args[0].i, c->args[1].i, NULL); }
 
+/* createTextureSurface(int width, int height): one whose every frame is taken into memory, for a SurfaceTexture. */
+N(EN_createTextureSurface) { c->ret.j = (i64)(mg_addr)surf_new_with(c->args[0].i, c->args[1].i, NULL, true, &E.config, 1); }
+
 /* createWindowSurface(Object view, int width, int height): a pbuffer whose frames are shown where the view is. */
 N(EN_createWindowSurface)
 {
@@ -2284,12 +2473,18 @@ N(EN_resizeSurface)
     gl_surf *s = surf_arg(c, 0);
     gl_ctx *x = ctx_arg(c, 1);
     EGLint attribs[] = { EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE };
+    gl_surf in;
     EGLSurface fresh;
+    void *window = NULL;
+    bool refused = false;
     c->ret.z = false;
     if (!s || !x || !egl_ready() || c->args[2].i <= 0 || c->args[3].i <= 0) return;
     attribs[1] = c->args[2].i;
     attribs[3] = c->args[3].i;
-    fresh = E.create_pbuffer(E.display, s->config, attribs);
+    fresh = s->window ? own_window(s->layer, s->config, attribs[1], attribs[3], &window, &refused) : NULL;
+    memset(&in, 0, sizeof(in));
+    if (!fresh && !refused && s->memory) fresh = memory_surface(&in, s->config, attribs[1], attribs[3]);
+    if (!fresh && !refused) fresh = E.create_pbuffer(E.display, s->config, attribs);
     if (!fresh) {
         mg_warn("java: a window surface could not be made %dx%d (EGL error 0x%x): it stays %dx%d", (int)attribs[1], (int)attribs[3],
                 (unsigned)E.get_error(), s->width, s->height);
@@ -2297,12 +2492,22 @@ N(EN_resizeSurface)
     }
     if (!E.make_current(E.display, fresh, fresh, x->handle)) {
         E.destroy_surface(E.display, fresh);
+        if (window) own_window_gone(window);
+        if (in.memory) memory_gone(in.memory);
         return;
     }
     mg_info("java: a window surface is %dx%d from now on, as its view (it was %dx%d)", (int)attribs[1], (int)attribs[3], s->width, s->height);
     if (s->mutex) mg_egl_keyed_mutex(s->mutex, false);
     ring_drop(s);
     E.destroy_surface(E.display, s->handle);
+    if (s->window) own_window_gone(s->window);
+    if (s->memory) memory_gone(s->memory);
+    s->memory = in.memory;
+    s->memory_px = in.memory_px;
+    s->memory_stride = in.memory_stride;
+    s->memory_opaque = in.memory_opaque;
+    s->window = window;
+    if (window) s->swaps = 0;
     s->handle = fresh;
     s->width = attribs[1];
     s->height = attribs[3];
@@ -2345,8 +2550,52 @@ N(EN_pace) { if (surf_arg(c, 0)) pace(surf_arg(c, 0)); }
 
 N(EN_isRenderThread) { c->ret.z = t_render; }
 
-/* glesVersion(): 3.0 where the display has OpenGL ES 3 configurations, else 2.0 (also with no EGL at all: Android always has 2). */
-N(EN_glesVersion) { c->ret.i = egl_ready() && E.es3 ? 0x30000 : 0x20000; }
+static void flag_there(const char *rest, void *user)
+{
+    (void)rest;
+    *(bool *)user = true;
+}
+
+/*
+ * glesVersion(): 3.0 where the display has OpenGL ES 3 configurations, else 2.0 (also with no EGL at all: Android always has 2).
+ *
+ * On a phone as the app's last start under the same Megler found it (gles.txt), with no flag set: ANGLE and its Direct3D device
+ * are made for the answer, 60 ms of Chrome's main thread at each start on the HP Elite x3, and an app that asks
+ * (ActivityManager.getDeviceConfigurationInfo, as it starts) draws with them later, on another thread, or not at all.
+ */
+N(EN_glesVersion)
+{
+    i32 version;
+#if MG_HOST_WINDOWS && MG_ARCH_ARM32
+    char path[700], *kept, line[32];
+    size_t size = 0;
+    u32 stamp = 0, of = 0, was = 0;
+    bool flags = false;
+    if (!E.state && mg_host_module_stamp((mg_addr)(void *)&egl_ready, &stamp) && stamp) {
+        mg_flags_each("", flag_there, &flags);
+        snprintf(path, sizeof(path), "%s/gles.txt", megler_data_dir());
+        kept = flags ? NULL : (char *)mg_file_read_all(path, &size);
+        if (kept && size < sizeof(line)) {
+            memcpy(line, kept, size);
+            line[size] = 0;
+            if (sscanf(line, "%x %x", &of, &was) == 2 && of == stamp && (was == 0x20000 || was == 0x30000)) {
+                free(kept);
+                c->ret.i = (i32)was;
+                return;
+            }
+        }
+        free(kept);
+    }
+#endif
+    version = egl_ready() && E.es3 ? 0x30000 : 0x20000;
+#if MG_HOST_WINDOWS && MG_ARCH_ARM32
+    if (stamp && !flags && E.state == 1) {
+        snprintf(line, sizeof(line), "%08x %x", (unsigned)stamp, (unsigned)version);
+        mg_file_write_all(path, line, strlen(line));
+    }
+#endif
+    c->ret.i = version;
+}
 
 /* hide(): no view's frames are shown (the original's: every SurfaceView of its with EGL on it said this when it went). */
 N(EN_hide)
@@ -2430,7 +2679,7 @@ void *mg_java_gl_window_surface(mg_jobj *view, int width, int height, void *cons
         mg_lock_release(&g_window_lock);
         if (!l) return NULL;
     }
-    s = surf_new_with(width, height, l, configs, count);
+    s = surf_new_with(width, height, l, !l, configs, count);
     if (!s) return NULL;
     n = (native_surf *)mg_alloc(sizeof(*n));
     n->s = s;
@@ -2498,6 +2747,11 @@ bool mg_java_gl_share_frame(void *display, void *pbuffer, mg_java_gl_share *shar
 }
 
 bool mg_java_gl_shares_frames(void) { return g_shell && g_shell->texture_frame && g_shell->draw_texture && egl_ready() && E.share; }
+
+bool mg_java_gl_shares_textures(void)
+{
+    return g_shell && g_shell->texture_frame && g_shell->draw_texture && g_shell->gl_share_context && egl_ready();
+}
 
 void mg_java_gl_share_gone(int id)
 {
@@ -2631,7 +2885,7 @@ i32 mg_java_gl_window_swap(void *surface, int width, int height, int texture_id,
 #endif
     if (width > 0 && height > 0 && (width != n->s->width || height != n->s->height)) {
         /* The window's buffers are another size now: so is the surface, from the next frame on (the caller makes this one current). */
-        gl_surf *fresh = surf_new_with(width, height, n->s->layer, &n->config, 1);
+        gl_surf *fresh = surf_new_with(width, height, n->s->layer, !n->s->layer, &n->config, 1);
         if (fresh) {
             mg_info("java: a window surface of native code's is %dx%d from now on (it was %dx%d)", width, height, n->s->width, n->s->height);
             surf_free(n->s);
@@ -3243,10 +3497,11 @@ N(E14_queryContext)
 N(E14_waitGL) { u32 (*f)(void) = (u32(*)(void))e14(E14_WAIT_GL); c->ret.z = !f || f(); }
 N(E14_waitNative) { u32 (*f)(EGLint) = (u32(*)(EGLint))e14(E14_WAIT_NATIVE); c->ret.z = !f || f(c->args[0].i); }
 N(E14_swapBuffers) { u32 (*f)(EGLDisplay, EGLSurface) = (u32(*)(EGLDisplay, EGLSurface))e14(E14_SWAP_BUFFERS); c->ret.z = f && f(e14_handle(c, 0), e14_handle(c, 1)); }
-/* EGLExt.eglPresentationTimeANDROID: where this EGL has none, the frame is shown when it is swapped, and the call is taken. */
+/* EGLExt.eglPresentationTimeANDROID: where this EGL has none, the frame is shown when it is swapped, and the time goes with it to who reads it (mg_egl_presentation_time). */
 N(E14_presentationTime)
 {
     u32 (*f)(EGLDisplay, EGLSurface, i64) = (u32(*)(EGLDisplay, EGLSurface, i64))e14(E14_PRESENTATION_TIME);
+    mg_egl_presentation_time(e14_handle(c, 1), c->args[2].j);
     c->ret.z = !f || f(e14_handle(c, 0), e14_handle(c, 1), c->args[2].j);
 }
 
@@ -3260,6 +3515,7 @@ static const mg_jhle k_natives[] = {
     { "megler/EGLNative", "createContext", "(IJ)J", EN_createContext },
     { "megler/EGLNative", "destroyContext", "(J)V", EN_destroyContext },
     { "megler/EGLNative", "createSurface", "(II)J", EN_createSurface },
+    { "megler/EGLNative", "createTextureSurface", "(II)J", EN_createTextureSurface },
     { "megler/EGLNative", "createWindowSurface", "(Ljava/lang/Object;II)J", EN_createWindowSurface },
     { "megler/EGLNative", "destroySurface", "(J)V", EN_destroySurface },
     { "megler/EGLNative", "makeCurrent", "(JJ)Z", EN_makeCurrent },

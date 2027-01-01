@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -74,6 +75,7 @@ struct Pad {
 std::mutex gMutex;                    // everything below
 std::vector<Pad> gPads;
 bool gRunning = false;
+std::condition_variable gChanged;     // a controller came, or the reading thread is to end
 std::thread gThread;
 event_token gGamepadAdded{}, gGamepadRemoved{}, gRawAdded{}, gRawRemoved{};
 bool gKeyboardSaid = false, gMouseSaid = false;
@@ -148,6 +150,7 @@ void addLocked(Gamepad const& gamepad, RawGameController const& raw)
                            pad.product & 0xffff, layout.c_str(), counts.c_str()));
     megler_input_device(pad.id, MEGLER_DEVICE_GAMEPAD, true, pad.name.c_str(), pad.vendor, pad.product);
     gPads.push_back(std::move(pad));
+    gChanged.notify_all();
 }
 
 /// A raw controller that is also a Gamepad (an Xbox controller is both) is read as the Gamepad.
@@ -287,23 +290,31 @@ void sayKeyboardAndMouse()
     if (mouse && !gMouseSaid) megler_input_device(MEGLER_DEVICE_ID_MOUSE, MEGLER_DEVICE_MOUSE, true, "Mouse", 0, 0), gMouseSaid = true;
 }
 
-/// The reading thread: the controllers ~120 times a second, the keyboard and the mouse every two seconds.
+/// The reading thread: the controllers ~120 times a second while there are any, the keyboard and the mouse every two seconds.
 void loop()
 {
-    unsigned ticks = 0;
+    using clock = std::chrono::steady_clock;
+    auto look = clock::now() + std::chrono::seconds(2);
     for (;;) {
+        bool any = false;
         {
-            std::lock_guard<std::mutex> lock(gMutex);
+            std::unique_lock<std::mutex> lock(gMutex);
+            // (Without a controller there is nothing to read: the thread woke 125 times a second all the same, in every app.)
+            gChanged.wait_until(lock, look, [] { return !gRunning || !gPads.empty(); });
             if (!gRunning) return;
             for (auto& pad : gPads) {
+                any = true;
                 try {
                     read(pad);
                 } catch (const hresult_error&) {
                 }
             }
         }
-        if (++ticks % 250 == 0) sayKeyboardAndMouse();
-        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        if (clock::now() >= look) {
+            sayKeyboardAndMouse();
+            look = clock::now() + std::chrono::seconds(2);
+        }
+        if (any) std::this_thread::sleep_for(std::chrono::milliseconds(8));
     }
 }
 
@@ -350,6 +361,7 @@ void stop()
         std::lock_guard<std::mutex> lock(gMutex);
         if (!gRunning) return;
         gRunning = false;
+        gChanged.notify_all();
         try {
             Gamepad::GamepadAdded(gGamepadAdded);
             Gamepad::GamepadRemoved(gGamepadRemoved);
@@ -382,6 +394,61 @@ void mouseUsed()
     if (gMouseSaid) return;
     gMouseSaid = true;
     megler_input_device(MEGLER_DEVICE_ID_MOUSE, MEGLER_DEVICE_MOUSE, true, "Mouse", 0, 0);
+}
+
+namespace {
+std::mutex gPointerMutex; // the two below
+winrt::Windows::UI::Core::CoreDispatcher gPointerDispatcher{nullptr};
+std::shared_ptr<std::function<void(int)>> gShowPointer;
+} // namespace
+
+void showPointerBy(std::function<void(int shape)> show)
+{
+    std::lock_guard<std::mutex> lock(gPointerMutex);
+    gPointerDispatcher = show ? winrt::Windows::UI::Core::CoreWindow::GetForCurrentThread().Dispatcher() : nullptr;
+    gShowPointer = show ? std::make_shared<std::function<void(int)>>(std::move(show)) : nullptr;
+}
+
+void pointerWanted(int shape)
+{
+    winrt::Windows::UI::Core::CoreDispatcher dispatcher{nullptr};
+    std::weak_ptr<std::function<void(int)>> show;
+    {
+        std::lock_guard<std::mutex> lock(gPointerMutex);
+        dispatcher = gPointerDispatcher;
+        show = gShowPointer;
+    }
+    if (!dispatcher) return;
+    try {
+        dispatcher.RunAsync(winrt::Windows::UI::Core::CoreDispatcherPriority::Normal, [show, shape] {
+            // (Put away on this very thread, so it is not put away in the middle of this; the player gone since: nothing.)
+            if (auto to = show.lock()) (*to)(shape);
+        });
+    } catch (const hresult_error&) {
+        // The window is going away; so is the request.
+    }
+}
+
+winrt::Windows::UI::Core::CoreCursor cursorOf(int shape)
+{
+    using winrt::Windows::UI::Core::CoreCursor;
+    using winrt::Windows::UI::Core::CoreCursorType;
+    CoreCursorType type = CoreCursorType::Arrow;
+    switch (shape) {
+    case 0: return nullptr;                                         // TYPE_NULL
+    case 1002: case 1020: type = CoreCursorType::Hand; break;       // TYPE_HAND, TYPE_GRAB
+    case 1003: type = CoreCursorType::Help; break;                  // TYPE_HELP
+    case 1004: type = CoreCursorType::Wait; break;                  // TYPE_WAIT
+    case 1006: case 1007: type = CoreCursorType::Cross; break;      // TYPE_CELL, TYPE_CROSSHAIR
+    case 1008: case 1009: type = CoreCursorType::IBeam; break;      // TYPE_TEXT, TYPE_VERTICAL_TEXT
+    case 1012: type = CoreCursorType::UniversalNo; break;           // TYPE_NO_DROP
+    case 1013: case 1021: type = CoreCursorType::SizeAll; break;    // TYPE_ALL_SCROLL, TYPE_GRABBING
+    case 1014: type = CoreCursorType::SizeWestEast; break;          // TYPE_HORIZONTAL_DOUBLE_ARROW
+    case 1015: type = CoreCursorType::SizeNorthSouth; break;        // TYPE_VERTICAL_DOUBLE_ARROW
+    case 1016: type = CoreCursorType::SizeNortheastSouthwest; break;// TYPE_TOP_RIGHT_DIAGONAL_DOUBLE_ARROW
+    case 1017: type = CoreCursorType::SizeNorthwestSoutheast; break;// TYPE_TOP_LEFT_DIAGONAL_DOUBLE_ARROW
+    }
+    return CoreCursor(type, 0);
 }
 
 } // namespace megler::app::inputDevices

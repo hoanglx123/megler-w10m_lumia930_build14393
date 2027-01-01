@@ -36,7 +36,11 @@ public interface WindowManager extends ViewManager {
         public android.os.IBinder token;
         public String packageName;
         private CharSequence mTitle = "";
-        private boolean mFitInsets = true;
+        /* What of the system the window stays clear of, and at which of its sides (megler.ViewRoot.fits); said by the app or its window where MEGLER_FITS_SAID is among the private flags. */
+        private int mFitTypes = WindowInsets.Type.systemBars(), mFitSides = 15;
+        private boolean mFitHidden;
+        /** (PRIVATE_FLAG_FIT_INSETS_CONTROLLED.) */
+        public static final int MEGLER_FITS_SAID = 0x10000000;
         public LayoutParams() { super(MATCH_PARENT, MATCH_PARENT); }
         public LayoutParams(int type) { this(); this.type = type; }
         public LayoutParams(int type, int flags) { this(); this.type = type; this.flags = flags; }
@@ -47,17 +51,28 @@ public interface WindowManager extends ViewManager {
         public final void setTitle(CharSequence t) { mTitle = t == null ? "" : t; }
         public final CharSequence getTitle() { return mTitle; }
         public final int copyFrom(LayoutParams o) {
-            width = o.width; height = o.height; x = o.x; y = o.y; type = o.type; flags = o.flags; softInputMode = o.softInputMode; gravity = o.gravity;
+            width = o.width; height = o.height; x = o.x; y = o.y; type = o.type; flags = o.flags; privateFlags = o.privateFlags; softInputMode = o.softInputMode; gravity = o.gravity;
             format = o.format; windowAnimations = o.windowAnimations; alpha = o.alpha; dimAmount = o.dimAmount; screenBrightness = o.screenBrightness;
             layoutInDisplayCutoutMode = o.layoutInDisplayCutoutMode; screenOrientation = o.screenOrientation; systemUiVisibility = o.systemUiVisibility;
             horizontalMargin = o.horizontalMargin; verticalMargin = o.verticalMargin; token = o.token; mTitle = o.mTitle;
+            mFitTypes = o.mFitTypes; mFitSides = o.mFitSides; mFitHidden = o.mFitHidden;
+            surfaceInsets.set(o.surfaceInsets); hasManualSurfaceInsets = o.hasManualSurfaceInsets; preservePreviousSurfaceInsets = o.preservePreviousSurfaceInsets;
             return 0xffffffff;
         }
-        public void setFitInsetsTypes(int t) { mFitInsets = t != 0; }
-        public void setFitInsetsSides(int s) {}
-        public void setFitInsetsIgnoringVisibility(boolean b) {}
-        public int getFitInsetsTypes() { return mFitInsets ? WindowInsets.Type.systemBars() : 0; }
-        public boolean isFitInsetsIgnoringVisibility() { return false; }
+        /** How far outside its bounds the window may draw: what the shadow of a raised window needs, as Android has it (megler.ViewRoot.drawWindows). */
+        public final android.graphics.Rect surfaceInsets = new android.graphics.Rect();
+        public final void setSurfaceInsets(View v, boolean manual, boolean preservePrevious) {
+            int in = (int) Math.ceil(v.getZ() * 2);
+            if (in == 0) surfaceInsets.setEmpty();
+            else surfaceInsets.set(Math.max(in, surfaceInsets.left), Math.max(in, surfaceInsets.top), Math.max(in, surfaceInsets.right), Math.max(in, surfaceInsets.bottom));
+            hasManualSurfaceInsets = manual;
+            preservePreviousSurfaceInsets = preservePrevious;
+        }
+        public void setFitInsetsTypes(int t) { mFitTypes = t; privateFlags |= MEGLER_FITS_SAID; }
+        public void setFitInsetsSides(int s) { mFitSides = s; privateFlags |= MEGLER_FITS_SAID; }
+        public void setFitInsetsIgnoringVisibility(boolean b) { mFitHidden = b; privateFlags |= MEGLER_FITS_SAID; }
+        public int getFitInsetsTypes() { return mFitTypes; }
+        public boolean isFitInsetsIgnoringVisibility() { return mFitHidden; }
         public void setBlurBehindRadius(int r) {}
         public void setColorMode(int m) {}
         public int describeContents() { return 0; }
@@ -191,7 +206,6 @@ public interface WindowManager extends ViewManager {
         public boolean preservePreviousSurfaceInsets;
         public boolean receiveInsetsIgnoringZOrder;
         public int subtreeSystemUiVisibility;
-        public android.graphics.Rect surfaceInsets;
         public long userActivityTimeout;
         public static boolean isSubWindowType(int p0) { return false; }
         public static boolean isSystemAlertWindowType(int p0) { return false; }
@@ -205,7 +219,7 @@ public interface WindowManager extends ViewManager {
         public int getBlurBehindRadius() { return 0; }
         public int getColorMode() { return 0; }
         public float getDesiredHdrHeadroom() { return (megler.Fill.get(meglerFill, "DesiredHdrHeadroom") instanceof Float ? (Float) megler.Fill.get(meglerFill, "DesiredHdrHeadroom") : 0f); }
-        public int getFitInsetsSides() { return 0; }
+        public int getFitInsetsSides() { return mFitSides; }
         public boolean getFrameRateBoostOnTouchEnabled() { return (megler.Fill.get(meglerFill, "FrameRateBoostOnTouchEnabled") instanceof Boolean ? (Boolean) megler.Fill.get(meglerFill, "FrameRateBoostOnTouchEnabled") : false); }
         public long getUserActivityTimeout() { return (megler.Fill.get(meglerFill, "UserActivityTimeout") instanceof Long ? (Long) megler.Fill.get(meglerFill, "UserActivityTimeout") : 0L); }
         public android.os.IBinder getWindowContextToken() { return (android.os.IBinder) megler.Fill.get(meglerFill, "WindowContextToken"); }
@@ -223,7 +237,6 @@ public interface WindowManager extends ViewManager {
         public void setHdrConversionEnabled(boolean p0) { meglerFill = megler.Fill.put(meglerFill, "HdrConversionEnabled", Boolean.valueOf(p0)); }
         public void setInsetsParams(java.util.List p0) {}
         public void setKeyboardCaptureEnabled(boolean p0) {}
-        public void setSurfaceInsets(android.view.View p0, boolean p1, boolean p2) {}
         public void setSystemApplicationOverlay(boolean p0) { meglerFill = megler.Fill.put(meglerFill, "SystemApplicationOverlay", Boolean.valueOf(p0)); }
         public void setTrustedOverlay() {}
         public void setUserActivityTimeout(long p0) { meglerFill = megler.Fill.put(meglerFill, "UserActivityTimeout", Long.valueOf(p0)); }

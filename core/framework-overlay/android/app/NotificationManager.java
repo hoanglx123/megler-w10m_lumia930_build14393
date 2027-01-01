@@ -40,8 +40,11 @@ public class NotificationManager {
         INTERRUPTION_FILTER_ALL = 1, INTERRUPTION_FILTER_PRIORITY = 2, INTERRUPTION_FILTER_NONE = 3, INTERRUPTION_FILTER_ALARMS = 4, INTERRUPTION_FILTER_UNKNOWN = 0;
     public static final String ACTION_NOTIFICATION_POLICY_ACCESS_GRANTED_CHANGED = "android.app.action.NOTIFICATION_POLICY_ACCESS_GRANTED_CHANGED", ACTION_APP_BLOCK_STATE_CHANGED = "android.app.action.APP_BLOCK_STATE_CHANGED";
     public void notify(int id, Notification n) { notify(null, id, n); }
-    public void notify(String tag, int id, Notification n) { android.util.Log.i("Megler", "notification " + id + ": " + (n != null ? n.meglerText() : "")); }
-    public void cancel(int id) {} public void cancel(String tag, int id) {} public void cancelAll() {}
+    // Kept, and shown by the phone, by megler.Notifications.
+    public void notify(String tag, int id, Notification n) { megler.Notifications.post(this, tag, id, n); }
+    public void cancel(int id) { cancel(null, id); }
+    public void cancel(String tag, int id) { megler.Notifications.cancel(tag, id); }
+    public void cancelAll() { megler.Notifications.cancelAll(); }
 
     public void createNotificationChannel(NotificationChannel channel) { createNotificationChannels(java.util.Arrays.asList(channel)); }
     public void createNotificationChannels(List<NotificationChannel> channels) {
@@ -324,10 +327,11 @@ public class NotificationManager {
         }
     }
 
-    public boolean areNotificationsEnabled() { return true; }
+    /** Whether the phone shows the app's: Windows' own switch for them (its settings' Notifications & actions). */
+    public boolean areNotificationsEnabled() { return megler.Permissions.notifications(); }
     public boolean areNotificationsPaused() { return false; }
     public int getImportance() { return IMPORTANCE_DEFAULT; }
-    public android.service.notification.StatusBarNotification[] getActiveNotifications() { return new android.service.notification.StatusBarNotification[0]; }
+    public android.service.notification.StatusBarNotification[] getActiveNotifications() { return megler.Notifications.active(); }
     public boolean isNotificationPolicyAccessGranted() { return false; }
     public int getCurrentInterruptionFilter() { return INTERRUPTION_FILTER_ALL; }
     public boolean canNotifyAsPackage(String p) { return false; }
@@ -396,7 +400,7 @@ public class NotificationManager {
     public int getAutomaticZenRuleState(java.lang.String p0) { return 0; }
     public java.util.Map getAutomaticZenRules() { return new java.util.HashMap(); }
     public int getBubblePreference() { return 0; }
-    public android.app.NotificationManager.Policy getConsolidatedNotificationPolicy() { return null; }
+    public android.app.NotificationManager.Policy getConsolidatedNotificationPolicy() { return getNotificationPolicy(); }
     public android.service.notification.ZenPolicy getDefaultZenPolicy() { return null; }
     public android.content.ComponentName getEffectsSuppressor() { return null; }
     public java.util.List getEnabledNotificationListenerPackages() { return new java.util.ArrayList(); }
@@ -460,7 +464,7 @@ public class NotificationManager {
     }
     public static class Policy implements android.os.Parcelable {
         private final java.util.HashMap<String, Object> meglerProps = new java.util.HashMap<>();
-        public static int[] ALL_PRIORITY_CATEGORIES;
+        public static final int[] ALL_PRIORITY_CATEGORIES = { NotificationManager.Policy.PRIORITY_CATEGORY_ALARMS, NotificationManager.Policy.PRIORITY_CATEGORY_MEDIA, NotificationManager.Policy.PRIORITY_CATEGORY_SYSTEM, NotificationManager.Policy.PRIORITY_CATEGORY_REMINDERS, NotificationManager.Policy.PRIORITY_CATEGORY_EVENTS, NotificationManager.Policy.PRIORITY_CATEGORY_MESSAGES, NotificationManager.Policy.PRIORITY_CATEGORY_CALLS, NotificationManager.Policy.PRIORITY_CATEGORY_REPEAT_CALLERS, NotificationManager.Policy.PRIORITY_CATEGORY_CONVERSATIONS, };
         public static final int CONVERSATION_SENDERS_ANYONE = 1;
         public static final int CONVERSATION_SENDERS_IMPORTANT = 2;
         public static final int CONVERSATION_SENDERS_NONE = 3;

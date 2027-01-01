@@ -81,6 +81,8 @@ void mg_artvm_gms_mount(void);
 void mg_artvm_compile_left(void);
 /* The app's class loader: classes C asks for by name and the system's loaders have not are looked for there. */
 void mg_artvm_set_app_loader(mg_jobj *loader);
+/* Whether it is that one. */
+bool mg_artvm_is_app_loader(mg_jobj *loader);
 /* A slot C keeps an object in (mg_dvm_add_root): its handle keeps its object for good. */
 void mg_artvm_add_root(mg_jobj **slot);
 
@@ -97,6 +99,23 @@ void *mg_artvm_out(mg_jobj *o);
 
 /* The calling thread's JNIEnv, attaching the thread to the VM when it is not yet. */
 void *mg_artvm_env(void);
+/*
+ * What ART says thread `t` does (art/runtime/thread_state.h; 0: it is none of ART's), the calling one or one that does not end meanwhile, and whether an address is
+ * in libart.so: for the end of one of the app's processes (bionic/mg_libc_misc.c, mg_process_may_stop), and for a main thread that stands (mg_artvm_stuck_say).
+ */
+/*
+ * The app's main thread has stood in one wait for so many seconds, ART's state of it says (drivers/mg_java.c, hot_main): where it and the app's other threads are is said by
+ * megler.Stuck, on a thread of its own, which ART stops none of the others for longer than it takes to read each one's stack.
+ */
+void mg_artvm_stuck_say(int seconds);
+enum { MG_ART_TIMED_WAITING = 68, MG_ART_SLEEPING = 69, MG_ART_BLOCKED = 70, MG_ART_WAITING = 71, MG_ART_NATIVE = 91 };
+struct mg_gthread;
+int mg_artvm_thread_state(const struct mg_gthread *t);
+bool mg_artvm_is_code(mg_addr a);
+/* An object's monitor left once by the calling thread, however it was entered; false where the thread has it no more. */
+bool mg_artvm_monitor_exit(mg_jobj *o);
+/* The calling thread `t` is to end where it is: whether ART has it no more, detached where it can be. */
+bool mg_artvm_leave(const struct mg_gthread *t);
 
 /* Natives in C, as mg_dvm_register takes them: kept, and registered with ART for each class it has (mg_artvm_bind). */
 void mg_artvm_register(const mg_jhle *table);
@@ -134,6 +153,16 @@ void *mg_artvm_direct_buffer(mg_jobj *o, i64 *capacity);
 void *mg_artvm_array_address(mg_jobj *o);
 /* A host thread as one of the app's (mg_dvm_thread_attach) and its end (mg_dvm_thread_detach); an object thrown. */
 bool mg_artvm_attach(const char *name, bool daemon);
+/*
+ * Native code's own call that C answers with Java's code (a function of libmediandk's: drivers/mg_java_nmedia.c), a scope as a native
+ * method is: the arrays C makes or is given in it are its own copies, written back and forgotten as it ends, and the handles let go of.
+ * Outside a native method there is no such end, and each array would be written back and read again by every later call of the thread's.
+ */
+typedef struct mg_artvm_call { void *arrays; int n, cap; } mg_artvm_call;
+void mg_artvm_call_begin(mg_artvm_call *c);
+void mg_artvm_call_end(mg_artvm_call *c);
+/* A thread of the app's ends: one that only the layer had made known to ART is made unknown to it. */
+void mg_artvm_thread_ends(void);
 void mg_artvm_detach(void);
 void mg_artvm_throw_object(mg_jobj *e);
 /* A shared library of the app's on its own class loader (megler.Native.appLibraryPaths), and those so far ("a:b"), or NULL. */
@@ -141,6 +170,15 @@ bool mg_artvm_add_app_library(const char *host_path);
 const char *mg_artvm_app_libraries(void);
 /* A scope loader (megler.ServiceClassLoader under ART) and its scope: native methods of its classes run in that scope. */
 void mg_artvm_note_scope_loader(mg_jobj *loader, int scope);
+/* The class loaders this thread makes until it is off again have the DEX files another loader has open, without the code compiled from them and without a mapping of their own. */
+void mg_artvm_share_code(bool on);
+/* The app's first frame has come. */
+void mg_artvm_first_frame(void);
+/* The app has ended, on a fault or not: what was kept of its starts' lookups for the next. */
+void mg_artvm_ended(bool fault);
+/* A wait of the calling thread's may be left from outside from now on, or no more; and has the one that says so leave the wait it is in with `e` (dvm/mg_dvm_internal.h, mg_dvm_leave_wait). */
+void mg_artvm_may_leave(bool on);
+bool mg_artvm_leave_wait(mg_jobj *e);
 /* Whether the calling thread runs a native method of the platform's, of a class of the boot class path: Java may be called. */
 bool mg_artvm_in_platform_native(void);
 mg_jobj *mg_artvm_throwable_loader(mg_jobj *t);
@@ -152,6 +190,8 @@ mg_jobj *mg_artvm_throwable_loader(mg_jobj *t);
 bool mg_artvm_hot_start(void);
 bool mg_artvm_hot_say(void);
 void mg_artvm_hot_rest(bool rest);
+/* The framework's bare signatures called since it was last asked, said (drivers/mg_java.c, hot_main). */
+void mg_artvm_stubs_say(void);
 struct mg_thread *mg_artvm_host_of_peer(mg_jobj *peer);
 void mg_artvm_gc_totals(u64 *collections, u64 *ns);
 /* ART's collector asked for what Megler's natives want (dvm/mg_dvm_gc.c routes here): a collection, finalization, native memory made. */
@@ -174,11 +214,13 @@ void mg_artvm_native_allocation(i64 bytes);
  */
 void mg_artvm_heap_bound(bool large_heap);
 void mg_artvm_heap_short(const char *why);
-void mg_artvm_heap_out(const char *why);
+void mg_artvm_heap_out(const char *why, u64 bytes);      /* (`bytes`: what it wanted, 0 where that is no matter) */
 void mg_artvm_heap_low(const char *why);
 bool mg_artvm_heap_await(void);
 void mg_artvm_heap_tick(void);
 bool mg_artvm_heap_give(const char *why);
+/* And nor did the picture after a collection: the last of what the heap may still grow into, but for 24 MB, where no reserve of addresses is left (heap_last). */
+bool mg_artvm_heap_give_last(const char *why);
 void mg_artvm_heap_said(char *out, size_t cap);
 /*
  * Whether that check has something to do: the limit still undecided, and the addresses said to run short or room made for an
@@ -195,6 +237,8 @@ bool mg_artvm_throw_fmt(const char *cls, const char *fmt, va_list ap);
 mg_jobj *mg_artvm_pending(void);
 void mg_artvm_clear_pending(void);
 const char *mg_artvm_describe_pending(char *buf, size_t n);
+/* The pending exception's frames and its causes' (mg_dvm_pending_stacks). */
+size_t mg_artvm_pending_stacks(char *buf, size_t n);
 
 #ifdef __cplusplus
 }

@@ -171,6 +171,7 @@ public:
 private:
     static bool openThunk(void* user, int rate);
     static void writeThunk(void* user, const int16_t* samples, int frames);
+    static int delayThunk(void* user);
     static void routeThunk(void* user, int route);
     static bool volumeThunk(void* user, float level, int mute);
 
@@ -182,6 +183,7 @@ private:
 
     // The mixer's: a block to the player; false when it does not take it (the block is then dropped at its own pace).
     bool writeMedia(MediaOut& out, const int16_t* samples, int frames);
+    int delay();
 
     // The owner thread's.
     void ownerLoop();

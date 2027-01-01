@@ -56,8 +56,14 @@ std::string unavailable();
 /// (Android's Surface.ROTATION_*); megler_run itself is called on a worker
 /// thread, so that the UI thread stays free for the swap chain the app's render
 /// thread will ask it to take (WindowHost). False when a run is already there.
+///
+/// `early`: before the window is laid out and what the phone is has been asked (a Java app's): the core starts Android's runtime and the
+/// framework meanwhile, and the app's own code waits (megler_app_waits) until windowReady is said, Windows has answered and the
+/// phone's folders are found.
 bool start(const ApkEntry& apk, winrt::Windows::UI::Xaml::Controls::SwapChainPanel const& panel, int width, int height,
-           int densityDpi, int rotation, bool gamepadConnected);
+           int densityDpi, int rotation, bool gamepadConnected, bool early = false);
+/// The window of an app begun early has its shape, and the surface and what covers it have been told. UI thread.
+void windowReady();
 
 /// The run's screen and its sound, or null before start().
 std::shared_ptr<WindowHost> window();
@@ -96,6 +102,10 @@ void setSurface(int width, int height, int densityDpi, int rotation);
 // The app's place on the phone, from the application's and the window's
 // events. Android has one "paused": here it is suspended or not visible.
 void setSuspended(bool suspended);
+/// How this package's app ended when it last ran (MEGLER_ENDED_*), as Windows says it with the activation this process began with. A
+/// later activation, of this very process, is no word on that. Before start() (megler_run_config.ended_unseen: one that Windows
+/// ended while it was suspended comes back on the page it was on).
+void endedBefore(int how);
 void trimGraphicsForSuspend();
 void setVisible(bool visible);
 /// Megler's screen saver covers the app's window whole (AppShell::updateCovered), or no longer does: to the app the screen

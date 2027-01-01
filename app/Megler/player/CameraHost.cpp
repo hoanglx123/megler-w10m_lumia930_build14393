@@ -13,6 +13,7 @@
 #include <winrt/Windows.Media.Capture.h>
 #include <winrt/Windows.Media.Devices.h>
 #include <winrt/Windows.Media.MediaProperties.h>
+#include <winrt/Windows.Storage.Streams.h>
 
 #include <algorithm>
 #include <chrono>
@@ -48,6 +49,9 @@ using winrt::Windows::Graphics::Imaging::SoftwareBitmap;
 using winrt::Windows::Media::Devices::AutoFocusRange;
 using winrt::Windows::Media::Devices::FocusMode;
 using winrt::Windows::Media::Devices::FocusSettings;
+using winrt::Windows::Media::MediaProperties::IMediaEncodingProperties;
+using winrt::Windows::Media::MediaProperties::ImageEncodingProperties;
+using winrt::Windows::Media::MediaProperties::VideoEncodingProperties;
 
 namespace {
 
@@ -192,7 +196,10 @@ struct CameraHost::Camera {
     MediaFrameSource source{nullptr};
     MediaFrameReader reader{nullptr};
     winrt::event_token arrived{}, failed{};
-    bool focusControl = false, continuousFocus = false, macro = false, torch = false, torchOn = false;
+    bool focusControl = false, continuousFocus = false, macro = false, torch = false, torchOn = false, flash = false;
+    // The photo stream: whether it is one of its own (a photo leaves the preview's format alone), and the size it was last set to.
+    bool photos = false;
+    int photoWidth = 0, photoHeight = 0;
     // The picture's way to the core: one call at a time, and none once `streaming` has gone false under the lock.
     std::mutex frameMutex;
     bool streaming = false, gone = false;
@@ -212,8 +219,12 @@ namespace {
 std::mutex gMutex; // everything below
 bool gSearched = false;
 std::vector<Device> gDevices;
-std::wstring gStateFile, gFlagFolder;
+std::wstring gStateFile, gFlagFolder, gFoundFile;
+std::string gSystem;
 bool gPortraitNative = false;
+/// The cameras an earlier start of the app's found (foundBefore), where they were read; looked for once.
+bool gLooked = false;
+std::vector<Device> gFoundBefore;
 
 /// LocalState\camera.txt: "<focus> <light> <id>" a line, what was seen when each camera was last opened.
 void readState(std::vector<Device>& devices) {
@@ -252,6 +263,55 @@ void placeDevice(Device& d) {
         // A front camera looks the other way, so the same mounting turns its picture the other way round.
         d.orientation = int((360u - ((gPortraitNative ? 90u : 0u) + d.angle) % 360u) % 360u);
     }
+}
+
+/// The cameras as placed and as the flags have them, and what was seen of each when it was last opened. With gMutex held.
+void finish(std::vector<Device>& devices);
+
+/*
+ * The cameras an earlier start of the app's found, from gFoundFile: "<Windows>" and then "<panel>\t<angle>\t<angle known>\t<id>\t<name>" a line. A phone's are
+ * built in, and nearly every app, or Google Play services in it, asks as it starts whether there are any (PackageManager.hasSystemFeature, Camera.getNumberOfCameras), most on
+ * their main thread: Windows took 0.1 to 0.6 s to say so on the HP Elite x3, at every start. Those are answered from here; Windows is asked once a camera is to be opened.
+ * Written where Windows found some; another build of Windows asks anew. False where there are none. With gMutex held.
+ */
+bool foundBefore() {
+    if (gLooked) return !gFoundBefore.empty();
+    gLooked = true;
+    std::string text, line;
+    if (gFoundFile.empty() || !files::read(gFoundFile, text)) return false;
+    std::istringstream lines(text);
+    if (!std::getline(lines, line) || line != gSystem) return false;
+    std::vector<Device> found;
+    while (std::getline(lines, line)) {
+        Device d;
+        int panel = 0, known = 0, at = 0;
+        if (sscanf(line.c_str(), "%d\t%u\t%d\t%n", &panel, &d.angle, &known, &at) < 3 || !at) return false;
+        const size_t tab = line.find('\t', size_t(at));
+        if (tab == std::string::npos) return false;
+        d.panel = Panel(panel);
+        d.angleKnown = known != 0;
+        d.id = line.substr(size_t(at), tab - size_t(at));
+        d.name = line.substr(tab + 1);
+        found.push_back(std::move(d));
+    }
+    if (found.empty()) return false;
+    finish(found);
+    gFoundBefore = std::move(found);
+    return true;
+}
+
+/// With gMutex held.
+void keepFound() {
+    if (gFoundFile.empty() || gDevices.empty()) return;
+    std::string text = gSystem + "\n";
+    for (const Device& d : gDevices) {
+        std::string name = d.name;
+        for (char& c : name)
+            if (c == '\t' || c == '\n' || c == '\r') c = ' ';
+        text += format("%d\t%u\t%d\t%s\t%s\n", int(d.panel), unsigned(d.angle), d.angleKnown ? 1 : 0, d.id.c_str(), name.c_str());
+    }
+    std::string before;
+    if (!files::read(gFoundFile, before) || before != text) files::write(gFoundFile, text);
 }
 
 std::vector<Device> findGroups() {
@@ -320,6 +380,19 @@ std::string describe(int i, const Device& d) {
                   panelName(d.panel), d.angleKnown ? std::to_string(d.angle).c_str() : "?");
 }
 
+void finish(std::vector<Device>& devices) {
+    readState(devices);
+    for (size_t i = 0; i < devices.size(); i++) {
+        placeDevice(devices[i]);
+        const int forced = flagOrientation(int(i));
+        if (forced >= 0) {
+            shellLog::write(format("camera: flag camera-orientation-%d-%d: camera %d's picture is taken as turned %d degrees, not %d", int(i), forced, int(i), forced,
+                                   devices[i].orientation));
+            devices[i].orientation = forced;
+        }
+    }
+}
+
 /// The cameras, looked for once, on the worker (Windows' calls want an apartment).
 void search() {
     {
@@ -331,6 +404,7 @@ void search() {
         std::string how;
     };
     auto s = std::make_shared<Search>();
+    const auto began = std::chrono::steady_clock::now();
     if (!worker().run(
             [s] {
                 try {
@@ -360,20 +434,23 @@ void search() {
     std::lock_guard<std::mutex> lock(gMutex);
     if (gSearched) return;
     gSearched = true;
-    readState(found);
-    for (size_t i = 0; i < found.size(); i++) {
-        placeDevice(found[i]);
-        const int forced = flagOrientation(int(i));
-        if (forced >= 0) {
-            shellLog::write(format("camera: flag camera-orientation-%d-%d: camera %d's picture is taken as turned %d degrees, not %d", int(i), forced, int(i), forced,
-                                   found[i].orientation));
-            found[i].orientation = forced;
-        }
-    }
+    finish(found);
     gDevices = std::move(found);
+    keepFound();
     std::string list;
     for (size_t i = 0; i < gDevices.size(); i++) list += (i ? "; " : "") + describe(int(i), gDevices[i]);
-    shellLog::write(format("camera: %d cameras, looked for %s%s%s", int(gDevices.size()), how.c_str(), gDevices.empty() ? "" : ": ", list.c_str()));
+    shellLog::write(format("camera: %d cameras, looked for %s in %.0f ms%s%s", int(gDevices.size()), how.c_str(),
+                           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count(), gDevices.empty() ? "" : ": ", list.c_str()));
+}
+
+/// The cameras as an app may ask of them without opening one: those of an earlier start until Windows has been asked. With gMutex held by `lock`, given back for the search.
+const std::vector<Device>& devices(std::unique_lock<std::mutex>& lock) {
+    if (!gSearched && !foundBefore()) {
+        lock.unlock();
+        search();
+        lock.lock();
+    }
+    return gSearched ? gDevices : gFoundBefore;
 }
 
 bool device(int index, Device& out) {
@@ -506,8 +583,10 @@ CameraHost& CameraHost::shared() {
     return *host;
 }
 
-void CameraHost::configure(const std::wstring& stateFile, const std::wstring& flagFolder, bool portraitNative) {
+void CameraHost::configure(const std::wstring& stateFile, const std::wstring& flagFolder, bool portraitNative, const std::wstring& foundFile, const std::string& system) {
     std::lock_guard<std::mutex> lock(gMutex);
+    gFoundFile = foundFile;
+    gSystem = system;
     gStateFile = stateFile;
     gFlagFolder = flagFolder;
     gPortraitNative = portraitNative;
@@ -524,6 +603,8 @@ megler_camera_host CameraHost::callbacks() {
     host.focus = &focusThunk;
     host.torch = &torchThunk;
     host.close = &closeThunk;
+    host.photo_sizes = &photoSizesThunk;
+    host.photo = &photoThunk;
     return host;
 }
 
@@ -536,14 +617,15 @@ std::string CameraHost::summary() {
 }
 
 int CameraHost::countThunk(void*) {
-    search();
-    std::lock_guard<std::mutex> lock(gMutex);
-    return int(gDevices.size());
+    std::unique_lock<std::mutex> lock(gMutex);
+    return int(devices(lock).size());
 }
 
 bool CameraHost::infoThunk(void*, int index, megler_camera_info* info) {
-    Device d;
-    if (!device(index, d)) return false;
+    std::unique_lock<std::mutex> lock(gMutex);
+    const std::vector<Device>& all = devices(lock);
+    if (index < 0 || index >= int(all.size())) return false;
+    const Device d = all[size_t(index)];
     *info = {};
     info->facing = d.facing;
     info->orientation = d.orientation;
@@ -618,6 +700,9 @@ void* CameraHost::openThunk(void*, int index, megler_camera_caps* caps, int* err
                     for (AutoFocusRange r : focus.SupportedFocusRanges()) camera->macro |= r == AutoFocusRange::Macro;
                 }
                 camera->torch = controller.TorchControl().Supported();
+                camera->flash = controller.FlashControl().Supported();
+                const auto streams = camera->capture.MediaCaptureSettings().VideoDeviceCharacteristic();
+                camera->photos = streams != VideoDeviceCharacteristic::AllStreamsIdentical && streams != VideoDeviceCharacteristic::PreviewPhotoStreamsIdentical;
                 // A camera that stops for good (another app takes it, it is unplugged): the core hears it once.
                 std::weak_ptr<Camera> weak = camera;
                 camera->failed = camera->capture.Failed([weak](const MediaCapture&, const MediaCaptureFailedEventArgs& args) {
@@ -654,6 +739,7 @@ void* CameraHost::openThunk(void*, int index, megler_camera_caps* caps, int* err
     caps->focus = camera->focusControl;
     caps->macro = camera->macro;
     caps->torch = camera->torch;
+    caps->flash = camera->photos && camera->flash;
     {
         std::lock_guard<std::mutex> lock(gMutex);
         for (Device& known : gDevices)
@@ -910,6 +996,120 @@ void CameraHost::torchThunk(void*, void* handle, bool on) {
             }
         },
         callLimit);
+}
+
+namespace {
+
+/// A size of the photo stream's, however Windows says it.
+std::pair<int, int> sizeOf(const IMediaEncodingProperties& p) {
+    if (auto image = p.try_as<ImageEncodingProperties>()) return {int(image.Width()), int(image.Height())};
+    if (auto video = p.try_as<VideoEncodingProperties>()) return {int(video.Width()), int(video.Height())};
+    return {0, 0};
+}
+
+} // namespace
+
+/// The sizes a photo can have: the photo stream's, where the camera has one of its own. A camera whose photos come from the preview's stream (most of a PC's) would
+/// have to stop previewing for another size, so it says none, and the layer makes a photo of the preview's picture.
+int CameraHost::photoSizesThunk(void*, void* handle, megler_camera_size* sizes, int most) {
+    auto c = of(handle);
+    if (!c || !c->capture || !c->photos) return 0;
+    auto found = std::make_shared<std::vector<std::pair<int, int>>>();
+    const bool ran = worker().run(
+        [c, found] {
+            try {
+                for (const IMediaEncodingProperties& p : c->capture.VideoDeviceController().GetAvailableMediaStreamProperties(MediaStreamType::Photo)) {
+                    const std::pair<int, int> s = sizeOf(p);
+                    if (s.first >= 32 && s.second >= 32 && std::find(found->begin(), found->end(), s) == found->end()) found->push_back(s);
+                }
+            } catch (const winrt::hresult_error& e) {
+                shellLog::write("camera: the sizes of its photos could not be read: " + hresultText(e));
+            }
+        },
+        callLimit);
+    if (!ran) return 0;
+    std::stable_sort(found->begin(), found->end(), [](const auto& a, const auto& b) { return int64_t(a.first) * a.second > int64_t(b.first) * b.second; });
+    int n = 0;
+    std::string text;
+    for (const auto& s : *found) {
+        if (n == most) break;
+        sizes[n++] = {s.first, s.second, 0, 0};
+        text += format("%s%dx%d", text.empty() ? "" : ", ", s.first, s.second);
+    }
+    shellLog::write(format("camera: camera %d takes photos of %s%s", c->index, n ? text.c_str() : "no size of its own", c->flash ? "; its light flashes" : ""));
+    return n;
+}
+
+/// A photo while the preview goes on: the photo stream set to the size, once, and the file Windows makes of it. (Its quality is Windows' own.)
+bool CameraHost::photoThunk(void*, void* handle, int width, int height, int, int flash, megler_camera_photo_fn photo, void* core) {
+    auto c = of(handle);
+    if (!c || !c->capture || !c->reader || !c->photos) return false;
+    struct Taken {
+        std::vector<uint8_t> file;
+        std::string why;
+        double setMs = 0, tookMs = 0;
+    };
+    auto t = std::make_shared<Taken>();
+    const bool ran = worker().run(
+        [c, t, width, height, flash] {
+            using winrt::Windows::Storage::Streams::DataReader;
+            using winrt::Windows::Storage::Streams::InMemoryRandomAccessStream;
+            const auto ms = [](std::chrono::steady_clock::time_point since) { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - since).count(); };
+            auto began = std::chrono::steady_clock::now();
+            try {
+                auto controller = c->capture.VideoDeviceController();
+                if (c->photoWidth != width || c->photoHeight != height) {
+                    IMediaEncodingProperties best{nullptr};
+                    for (const IMediaEncodingProperties& p : controller.GetAvailableMediaStreamProperties(MediaStreamType::Photo)) {
+                        if (sizeOf(p) != std::pair<int, int>{width, height}) continue;
+                        if (!best || (best.Subtype() != L"JPEG" && p.Subtype() == L"JPEG")) best = p;
+                    }
+                    if (!best) {
+                        t->why = "it has no such size";
+                        return;
+                    }
+                    controller.SetMediaStreamPropertiesAsync(MediaStreamType::Photo, best).get();
+                    c->photoWidth = width;
+                    c->photoHeight = height;
+                }
+                auto light = controller.FlashControl();
+                if (light.Supported()) {
+                    // (The light on for the video is the user's: no flash is fired over it.)
+                    light.Enabled(flash != MEGLER_CAMERA_FLASH_OFF && !c->torchOn);
+                    if (flash != MEGLER_CAMERA_FLASH_OFF) light.Auto(flash == MEGLER_CAMERA_FLASH_AUTO);
+                }
+                t->setMs = ms(began);
+                began = std::chrono::steady_clock::now();
+                ImageEncodingProperties jpeg = ImageEncodingProperties::CreateJpeg();
+                jpeg.Width(uint32_t(width));
+                jpeg.Height(uint32_t(height));
+                InMemoryRandomAccessStream stream;
+                c->capture.CapturePhotoToStreamAsync(jpeg, stream).get();
+                const uint64_t size = stream.Size();
+                if (size == 0 || size > 64u << 20) {
+                    t->why = format("a file of %llu bytes came", (unsigned long long)size);
+                    return;
+                }
+                DataReader reader(stream.GetInputStreamAt(0));
+                reader.LoadAsync(uint32_t(size)).get();
+                t->file.resize(size_t(size));
+                reader.ReadBytes(t->file);
+                reader.Close();
+                stream.Close();
+                t->tookMs = ms(began);
+            } catch (const winrt::hresult_error& e) {
+                t->why = hresultText(e);
+                t->file.clear();
+            }
+        },
+        callLimit);
+    if (!ran || t->file.empty()) {
+        shellLog::write(format("camera: camera %d's photo of %dx%d failed: %s", c->index, width, height, ran ? t->why.c_str() : "Windows did not answer in time"));
+        return false;
+    }
+    shellLog::write(format("camera: camera %d's photo of %dx%d: %u KB, taken in %.0f ms (%.0f more to set it up)", c->index, width, height, unsigned(t->file.size() >> 10), t->tookMs, t->setMs));
+    photo(core, t->file.data(), t->file.size());
+    return true;
 }
 
 void CameraHost::closeThunk(void* user, void* handle) {

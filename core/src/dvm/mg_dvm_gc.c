@@ -35,8 +35,9 @@
 
 /* ------------------------------------------------------------ the C roots */
 
-/* (A Java app's GL threads take 32, the window's layers 8, native code's windows of SurfaceViews 48: 64 was not enough.) */
-#define MAX_ROOTS 256
+/* (A Java app's GL threads take 32, the window's layers 8, native code's windows 256: 64 of them, of a view, a texture and two
+   bitmaps each.) */
+#define MAX_ROOTS 512
 static mg_jobj **g_roots[MAX_ROOTS];
 static volatile i32 g_nroots;
 
@@ -280,7 +281,7 @@ static volatile i32 g_stop_moved;      /* goes on with each thread stopped and e
  */
 static volatile bool g_pressed;
 #define PRESSED_BELOW (160ull << 20) /* the machine's free memory under which the collector is pressed */
-#define KEEP_FREE (96ull << 20)      /* what a budget leaves the machine at least */
+#define KEEP_FREE (96ull << 20)      /* what a budget leaves the machine at least (keep_free) */
 /*
  * A collection alongside the app is behind: an allocating thread has made half a budget more than the one that asked for
  * it, or waits for it (mg_dvm_gc). Its markers then keep their usual priority until it ends, and the next one starts so
@@ -403,19 +404,19 @@ static void big_kept_say(u64 now)
     g_big_said_ns[n > 0] = now;
     at = (size_t)snprintf(line, sizeof(line), "gc:");
     if (loose)
-        at += (size_t)snprintf(line + at, sizeof(line) - at, " %d loose words of threads in native code or waits pointed into large primitive "
-                               "arrays that are none of their references, pinned or local, and kept none%s", (int)loose, n ? ";" : "");
-    if (n) at += (size_t)snprintf(line + at, sizeof(line) - at, " large objects a word of a thread's stack or registers reached first (%d in all):", (int)n);
+        at += mg_put(line + at, sizeof(line) - at, " %d loose words of threads in native code or waits pointed into large primitive "
+                     "arrays that are none of their references, pinned or local, and kept none%s", (int)loose, n ? ";" : "");
+    if (n) at += mg_put(line + at, sizeof(line) - at, " large objects a word of a thread's stack or registers reached first (%d in all):", (int)n);
     for (i = 0; i < n && i < BIG_KEPT_MAX && at + 200 < sizeof(line); i++) {
         const big_kept *b = &g_big_kept[i];
         if (!b->tid || !mg_dvm_thread_name_of(b->tid, name, sizeof(name))) mg_strlcpy(name, "?", sizeof(name));
-        at += (size_t)snprintf(line + at, sizeof(line) - at, "%s %s %.1f MB by a word of \"%s\" (thread %u): %s", i ? ";" : "",
-                               b->c && b->c->name ? b->c->name : "?", (double)b->bytes / 1048576.0, name, (unsigned)b->tid,
-                               b->where < MG_COUNT(k_kept_where) ? k_kept_where[b->where] : "?");
+        at += mg_put(line + at, sizeof(line) - at, "%s %s %.1f MB by a word of \"%s\" (thread %u): %s", i ? ";" : "",
+                     b->c && b->c->name ? b->c->name : "?", (double)b->bytes / 1048576.0, name, (unsigned)b->tid,
+                     b->where < MG_COUNT(k_kept_where) ? k_kept_where[b->where] : "?");
         if (b->where != KEPT_REGISTERS && b->where != KEPT_PARKED_REGS)
-            at += (size_t)snprintf(line + at, sizeof(line) - at, ", %u bytes in", (unsigned)b->above);
-        if (b->into) at += (size_t)snprintf(line + at, sizeof(line) - at, ", pointing %u bytes into it", (unsigned)b->into);
-        else at += (size_t)snprintf(line + at, sizeof(line) - at, ", pointing at its start");
+            at += mg_put(line + at, sizeof(line) - at, ", %u bytes in", (unsigned)b->above);
+        if (b->into) at += mg_put(line + at, sizeof(line) - at, ", pointing %u bytes into it", (unsigned)b->into);
+        else at += mg_put(line + at, sizeof(line) - at, ", pointing at its start");
     }
     mg_info("%s", line);
 }
@@ -510,7 +511,7 @@ static bool found_add(mg_jobj *r)
     return false;
 }
 
-static void scan_words(marker *k, mg_addr from, mg_addr to)
+static MG_READS_STACKS void scan_words(marker *k, mg_addr from, mg_addr to)
 {
     mg_addr p;
     from = MG_ALIGN_UP(from, sizeof(mg_addr));
@@ -1028,6 +1029,7 @@ static void exact_thread_roots(mg_dvm_thread *t, void *user)
 {
     (void)user;
     reach_ref(t->pending, NULL);
+    reach_ref(t->leave_with, NULL);
     reach_ref(t->peer, NULL);
     reach_ref(t->waiting_monitor, NULL);
     reach_word(&G.main, (mg_addr)t->scratch.l);
@@ -1037,13 +1039,19 @@ static void exact_thread_roots(mg_dvm_thread *t, void *user)
  * The threads stopped for this collection, with their registers. They are listed first, then stopped -- and resumed after
  * -- by the collecting thread and its helpers at once, each taking the next one: stopping Yandex Maps' 250 threads one
  * after another took 10 to 50 ms of every pause (package 526), a wait for each to be stopped.
+ *
+ * There is room for STOPPED_FIRST, and more is made as an app has more threads (room_for_stops). Up to 0.1.0.1046 there was
+ * not, and one thread past the 1024th was one that "could not be stopped": nothing was collected any more, as long as the
+ * app had so many. Bilibili's five processes, which are one here, have more on a PC (GitHub issue #4).
  */
-#define MAX_STOPPED 1024
-static struct {
+#define STOPPED_FIRST 1024
+typedef struct stopped_thread {
     mg_dvm_thread *t;
     mg_thread_regs regs;
     volatile i32 held;                 /* parked in a wait() and held so (mg_dvm_park_hold), not stopped */
-} g_stopped[MAX_STOPPED];
+} stopped_thread;
+static stopped_thread g_stopped_first[STOPPED_FIRST], *g_stopped = g_stopped_first;
+static int g_stopped_cap = STOPPED_FIRST;
 static volatile i32 g_nheld;
 static int g_nstopped;
 static volatile i32 g_stop_next;
@@ -1057,12 +1065,12 @@ static void list_thread(mg_dvm_thread *t, void *user)
     (void)user;
     if (t == g_collector) return;
     /* A thread that cannot be stopped or whose stack cannot be scanned: no collection, rather than one that misses its roots. */
-    if (!t->host || !t->stack_hi || g_nstopped == MAX_STOPPED) {
+    if (!t->host || !t->stack_hi || g_nstopped == g_stopped_cap) {
         char name[48];
         if (!g_stop_failed) {
             mg_dvm_thread_label(t, name, sizeof(name));
             snprintf(g_stop_failed_why, sizeof(g_stop_failed_why), "the thread %s of the runtime's could not be stopped (%s)", name,
-                     !t->host ? "the host does not know it" : !t->stack_hi ? "its stack is not known" : "more threads than the collector stops");
+                     !t->host ? "the host does not know it" : !t->stack_hi ? "its stack is not known" : "more threads than there is room for");
         }
         g_stop_failed = true;
         return;
@@ -1109,14 +1117,29 @@ static volatile i32 g_watch_ticks = WATCH_TICKS;
 static volatile i32 g_stops_given_up;
 static const char *volatile g_stop_step = "";       /* what the collecting thread does in the stop, for the log */
 /* Under g_watch_lock: the threads of this stop as listed, each not stopped (yet), stopped, or let go by the watch. */
-static mg_thread *g_stop_host[MAX_STOPPED];
-static volatile i32 g_stop_state[MAX_STOPPED];
+static mg_thread *g_stop_host_first[STOPPED_FIRST], **g_stop_host = g_stop_host_first;
+static volatile i32 g_stop_state_first[STOPPED_FIRST], *g_stop_state = g_stop_state_first;
 static int g_stop_listed;
 static const char *g_given_up_step = "";
 static u32 g_given_up_ms;
 static int g_given_up_running;         /* stops given up one after another */
 static volatile i32 g_retry_at;        /* when allocations may ask for a collection again, in ms of the clock (0: now) */
 static void (*volatile g_in_stop)(int stop);        /* the tests': called by the collecting thread with the threads stopped */
+/*
+ * Held from before a stop's first thread is stopped until its last is let go, and by a thread that makes a copy of the process
+ * (bionic/mg_proc.c, fork_locks_take): neither begins while the other is under way. A copy waits for the C library's own
+ * locks, malloc's among them, and where a stop is a signal it holds the signals back as it does (mg_host_fork): with a thread
+ * stopped inside malloc the copy waited for that one, the stop for the thread that made the copy, and the app stood still
+ * until the watch gave the stop up, 5 s later (1 copy in some 2500 of the test app forks under load, on a BlackBerry DTEK50).
+ */
+static mg_lock g_stop_lock = MG_LOCK_NAMED("the collector's stop");
+
+int mg_dvm_gc_fork_locks(mg_lock **out, int max)
+{
+    if (max < 1) return 0;
+    out[0] = &g_stop_lock;
+    return 1;
+}
 
 void mg_dvm_gc_set_in_stop(void (*fn)(int stop)) { g_in_stop = fn; }
 void mg_dvm_gc_set_stop_watch(u32 ticks) { mg_atomic_xchg(&g_watch_ticks, ticks ? (i32)ticks : WATCH_TICKS); }
@@ -1272,10 +1295,58 @@ static void resume_some(void *arg, int worker)
     }
 }
 
+static mg_dvm_thread *g_frames_first[STOPPED_FIRST + 1], **g_frames = g_frames_first;      /* stacks_round's, below */
+
+/*
+ * Room for so many threads in the lists a stop goes by, and for some more: made while none is stopped yet, for a stopped one
+ * may hold malloc's lock. Where there is no memory for it the lists stay as they are, and the stop fails (list_thread).
+ */
+static void room_for_stops(int threads)
+{
+    stopped_thread *stopped, *old;
+    mg_thread **host, **old_host;
+    volatile i32 *state, *old_state;
+    mg_dvm_thread **frames, **old_frames;
+    if (threads <= g_stopped_cap) return;
+    threads += threads / 4;
+    stopped = (stopped_thread *)calloc((size_t)threads, sizeof(*stopped));
+    host = (mg_thread **)calloc((size_t)threads, sizeof(*host));
+    state = (volatile i32 *)calloc((size_t)threads, sizeof(*state));
+    frames = (mg_dvm_thread **)calloc((size_t)threads + 1, sizeof(*frames));
+    if (!stopped || !host || !state || !frames) {
+        free(stopped);
+        free(host);
+        free((void *)state);
+        free(frames);
+        return;
+    }
+    /* (The watch looks at two of them, under this lock.) */
+    mg_lock_acquire(&g_watch_lock);
+    old = g_stopped, old_host = g_stop_host, old_state = g_stop_state, old_frames = g_frames;
+    g_stopped = stopped, g_stop_host = host, g_stop_state = state, g_frames = frames;
+    g_stop_listed = 0;
+    mg_lock_release(&g_watch_lock);
+    if (old != g_stopped_first) {
+        free(old);
+        free(old_host);
+        free((void *)old_state);
+        free(old_frames);
+    }
+    g_stopped_cap = threads;
+}
+
+static void count_thread(mg_dvm_thread *t, void *user)
+{
+    (void)t;
+    ++*(int *)user;
+}
+
 /* Every thread of the runtime's but this one stopped, those gone left out; none when one of them cannot be. */
 static void stop_threads(void)
 {
-    int i, kept = 0;
+    int i, kept = 0, threads = 0;
+    mg_dvm_threads_each(count_thread, &threads);
+    room_for_stops(threads);
     g_nstopped = 0;
     g_stop_failed = false;
     g_stop_failed_why[0] = 0;
@@ -1284,13 +1355,24 @@ static void stop_threads(void)
         g_nstopped = 0;
         return;
     }
+    mg_lock_acquire(&g_stop_lock);
     window_open();
     g_stop_next = 0;
     g_nheld = 0;
     mg_dvm_gc_share(stop_some, NULL);
-    for (i = 0; i < g_nstopped; i++)
-        if (g_stopped[i].t) g_stopped[kept++] = g_stopped[i];
-    g_nstopped = kept;
+    /*
+     * Those gone left out, and what the watch goes by moved with them, under its lock: with a thread gone from the middle of
+     * the list, a stop given up let the last thread go twice and one after the gone never (threads_let_go).
+     */
+    mg_lock_acquire(&g_watch_lock);
+    for (i = 0; i < g_nstopped; i++) {
+        if (!g_stopped[i].t) continue;
+        g_stop_host[kept] = g_stop_host[i];
+        g_stop_state[kept] = g_stop_state[i];
+        g_stopped[kept++] = g_stopped[i];
+    }
+    g_nstopped = g_stop_listed = kept;
+    mg_lock_release(&g_watch_lock);
 }
 
 /*
@@ -1307,6 +1389,7 @@ static bool resume_threads(void)
         g_stop_next = 0;
         mg_dvm_gc_share(resume_some, NULL);
         mg_atomic_xchg(&g_window, WINDOW_NONE);
+        mg_lock_release(&g_stop_lock);
         if (t_cycle) marker_priority();
         g_given_up_running = 0;
         mg_atomic_xchg(&g_retry_at, 0);
@@ -1316,6 +1399,7 @@ static bool resume_threads(void)
     mg_lock_acquire(&g_watch_lock);
     mg_atomic_xchg(&g_window, WINDOW_NONE);
     mg_lock_release(&g_watch_lock);
+    mg_lock_release(&g_stop_lock);
     if (t_cycle) marker_priority();
     g_stop_failed = true;
     snprintf(g_stop_failed_why, sizeof(g_stop_failed_why), "nothing moved for %u ms with the threads stopped (%s): they were let go",
@@ -1429,13 +1513,12 @@ static void stopped_scanned(marker *k, int i)
  * thread alone, the 162 threads of Spotify's process (Google Play services' among them) took 18.8 ms of a collection that
  * stopped it; one alongside the app scans them at both its stops, and the threads were 220 (package 664).
  */
-static mg_dvm_thread *g_frames[MAX_STOPPED + 1];
 static int g_nframes;
 static volatile i32 g_scan_next;
 
 static void frames_listed(mg_dvm_thread *t, void *user)
 {
-    if (g_nframes < (int)MG_COUNT(g_frames)) g_frames[g_nframes++] = t;
+    if (g_nframes <= g_stopped_cap) g_frames[g_nframes++] = t;
     else *(bool *)user = true;
 }
 
@@ -1700,6 +1783,12 @@ static u64 g_addresses_free, g_addresses_at;
 static u64 (*g_address_probe)(void);
 #define ADDR_KEEP (192ull << 20)       /* the addresses a budget leaves free at least: others' (stacks, textures, the shell's) */
 #define ADDR_SHORT (128ull << 20)      /* the free addresses below which collections stop the app while they mark */
+/*
+ * Both are for the 2 GB of a 32-bit process on Windows. In one of 1 GB, a quarter of them the system's (iOS), a large app has
+ * fewer than either free for as long as it runs -- Play Store with Google Play services in it, 191 to 35 MB on the iPad 2:
+ * there a quarter of each.
+ */
+static u32 g_addresses_part = 1;
 /* For the frame meter and the log: collections made, and the time the world stood still in them. */
 static volatile i32 g_collections;
 static u64 g_pause_ns;
@@ -1778,6 +1867,7 @@ void mg_dvm_gc_set_address_probe(u64 (*free_bytes)(void))
 {
     g_address_probe = free_bytes;
     g_addresses_at = 0;
+    g_addresses_part = 1;
     g_addresses_free = free_bytes ? free_bytes() : 0;
 }
 
@@ -1793,35 +1883,47 @@ static void addresses_measured(void)
     u64 now = mg_time_monotonic_ns();
     if (g_address_probe) {
         g_addresses_free = g_address_probe();
+        g_addresses_part = 1;
         return;
     }
     if (sizeof(void *) != 4 || (g_addresses_at && now - g_addresses_at < 1000000000ull)) return;
     g_addresses_at = now;
-    if (mg_host_address_space(&free_mb, &largest, &reserved, &committed)) g_addresses_free = (u64)free_mb << 20;
+    if (mg_host_address_space(&free_mb, &largest, &reserved, &committed)) {
+        g_addresses_free = (u64)free_mb << 20;
+        g_addresses_part = free_mb + reserved + committed <= 1100 ? 4 : 1;
+    }
 }
 
 /* Short of addresses: collections due to allocation stop the app while they mark, which leaves nothing made meanwhile to keep. */
-static bool addresses_short(void) { return g_addresses_free && g_addresses_free < ADDR_SHORT; }
+static bool addresses_short(void) { return g_addresses_free && g_addresses_free < ADDR_SHORT / g_addresses_part; }
+
+/* What a budget leaves the machine: an eighth of one of less than 768 MB, the iPad 2's 512, of which an app in front has half. */
+static u64 keep_free(void)
+{
+    const u64 physical = mg_mem_physical();
+    return physical && physical / 8 < KEEP_FREE ? physical / 8 : KEEP_FREE;
+}
 
 /*
  * What may be made before the next collection, `live` having lived through this one as it traced it: half of it, at least
- * the least; and no more than half of what the machine has free beyond KEEP_FREE (g_pressed) -- where the host does not say,
+ * the least; and no more than half of what the machine has free beyond keep_free (g_pressed) -- where the host does not say,
  * a third of what is left of the app's limit; and, the process's free addresses known, no more than a quarter of them beyond
  * ADDR_KEEP: the heap holds what lives, a budget made before a collection and up to a budget more made while it marks
  * (mg_dvm_gc), and empty arenas for the next (mg_dvm_heap_trim).
  */
 static u64 budget_after(u64 live)
 {
-    const u64 available = mg_mem_available();
+    const u64 available = mg_mem_available(), kept = keep_free();
     u64 budget = live / 2 > g_min_budget ? live / 2 : g_min_budget, room = ~(u64)0;
     if (available) {
-        room = available > KEEP_FREE ? (available - KEEP_FREE) / 2 : 0;
+        room = available > kept ? (available - kept) / 2 : 0;
     } else {
         const u64 limit = mg_mem_limit(), used = mg_mem_usage();
         if (limit) room = used < limit ? (limit - used) / 3 : 0;
     }
     if (g_addresses_free) {
-        u64 addresses = g_addresses_free > ADDR_KEEP ? (g_addresses_free - ADDR_KEEP) / 4 : 0;
+        const u64 keep = ADDR_KEEP / g_addresses_part;
+        u64 addresses = g_addresses_free > keep ? (g_addresses_free - keep) / 4 : 0;
         if (addresses < room) room = addresses;
     }
     if (budget > room) budget = room > g_min_budget ? room : g_min_budget;
@@ -1901,7 +2003,7 @@ static void makers_said(const makers *k, char *out, size_t n)
     for (i = 0; i < MAKERS && k->t[i] && at + 60 < n; i++) {
         char name[48];
         mg_dvm_thread_label(k->t[i], name, sizeof(name));
-        at += (size_t)snprintf(out + at, n - at, "%s%s %.1f MB", i ? ", " : "", name, (double)k->bytes[i] / 1048576.0);
+        at += mg_put(out + at, n - at, "%s%s %.1f MB", i ? ", " : "", name, (double)k->bytes[i] / 1048576.0);
     }
     if (at && at + 30 < n) snprintf(out + at, n - at, " (of %.1f MB)", (double)k->all / 1048576.0);
 }
@@ -2594,6 +2696,7 @@ static void pin_thread(mg_dvm_thread *t, void *user)
 {
     (void)user;
     pin_root(t->pending, NULL);
+    pin_root(t->leave_with, NULL);
     pin_root(t->peer, NULL);
     pin_root(t->waiting_monitor, NULL);
     pin_root(t->waiting_on, NULL);
@@ -2667,6 +2770,7 @@ static void fix_thread(mg_dvm_thread *t, void *user)
     int i;
     (void)user;
     fix_ref(&t->pending);
+    fix_ref(&t->leave_with);
     fix_ref(&t->traced);
     fix_ref(&t->native_target);
     for (i = 0; i < (int)MG_COUNT(t->jni_locals); i++) fix_ref(&t->jni_locals[i]);
@@ -2823,7 +2927,7 @@ static void compact_after(const char *reason, char *said, size_t cap)
                          (double)mv.bytes / 1048576.0, (unsigned)mv.blocks, (unsigned)plan.arenas, (unsigned)plan.occupancy,
                          (unsigned)plan.arenas_empty, (unsigned)plan.arenas_fixed, (unsigned)mv.pinned_blocks);
     for (k = 1; k < MG_COUNT(k_pinned_by) && n < cap; k++)
-        n += (size_t)snprintf(said + n, cap - n, "%s%s %u", k > 1 ? ", " : "", k_pinned_by[k], (unsigned)mv.pinned_by[k]);
+        n += mg_put(said + n, cap - n, "%s%s %u", k > 1 ? ", " : "", k_pinned_by[k], (unsigned)mv.pinned_by[k]);
     if (n < cap)
         snprintf(said + n, cap - n,
                  "), %u objects for want of room for their hashes%s; %u identity hashes kept for moved objects; stopped %.1f ms (to stop %.1f, "

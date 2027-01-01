@@ -240,6 +240,13 @@ libcore's jars in `framework/art`). What it took:
   first called and a class whose static initialiser fails is failed for good, where the dvm looked again. They are
   bound a class at a time, the class's native methods found by reflection (which, unlike JNI's lookups, does not
   initialise it); a table entry with no method name answers every native of its class (an absent feature's).
+  *Since 2026-12-25 that is so for libcore's classes alone:* ART asks Megler for a native as it is first called
+  (`MeglerFindNative`, `find_native`), and the framework's classes (`megler/`, `android/`) are bound that way. Ahead of
+  time, every app's start loaded android.opengl's eight classes and looked 1300 methods through by reflection, 0.16 s of
+  the 0.53 ART took to start under qemu. The flag `art-bind-all` binds them all at the start again.
+- **The JIT's compiler loaded when there is something to compile** (2026-12-25, `MeglerCompilerReady` in
+  `tools/android9-art/patch-art.py`): by the JIT's own thread, before its first task takes the mutator lock, not by the
+  main thread as the runtime is made (`libdex2oat.so`, 3.5 MB: 0.06 s of those 0.53, some 0.1 on an HP Elite x3).
 - **Megler's stand-in libart.so** (the JNI tables and entry points some apps look up in maps) is not loaded with the
   flag: the real one is.
 - **The collector is CMS, not concurrent copying**: ART is built with no read barrier (`tools/android9-art.sh`) and
@@ -350,6 +357,10 @@ collector for good. A light per-thread listing helped find it: the flag `trace-s
 and top frame every 10 seconds (`MeglerStartThreadDumper`; it takes only the thread list's lock, as `ThreadList::Dump`
 blocks on a thread that never checks in). `tools/android9-art-app.sh` takes such flags in `MEGLER_ART_FLAGS`.
 
+What a library asks of Android through JNI is in the log with the flag `art-jnitrace-<part of a class's name>` (`com.netease.nis`): ART's own
+`-Xjnitrace` for the native methods of such classes, its CheckJNI on for it. A library that looks for a method Megler has not clears the exception,
+and nothing else tells of it.
+
 **Milestone 3, 2026-12-17: every test app runs on ART** (`tools/android9-art-app.sh <app>`, under qemu): natives 154 checks,
 gc 24, hello 89, procs 60, isoproc 53, bluetooth 57, nfc 33, wifi 33, camera 45, gl 93, crossapp 58 and plugin 27 (run as
 the harness pairs them), phoenix's four runs (23, 22, 21, 22) and webview 85 (AOSP's Chromium 128 WebView,
@@ -366,7 +377,8 @@ What it took, beyond the steps above:
   `VMStack.getClosestUserClassLoader` (the process of the code asking, `megler.Processes.current`, `code_scope`).
   And a class that an app loads with the boot class loader (`new DexFile(its APK).loadClass(name, null)`, as Facebook's
   apps load helpers of theirs to be let call hidden members) finds the framework's classes through the system loader
-  (`MeglerFrameworkForBootLoaded` in `ClassLinker::DoResolveType`); the app's own it does not, as on Android.
+  (`MeglerFrameworkForBootLoaded` in `ClassLinker::DoResolveType`); the app's own it does not, as on Android. What it has
+  found it finds there again (`bootloadedlookup`): the `DexCache` forgets a class when another takes its place, one of 1024.
   The app's processes share ART's boot class table: what such a class came from (its file's `DexCache`) is visited again
   in a collection's pause (`strongrootsnew`), as nothing logs it and the second process's belongs to the table alone.
 - **`System.exit` in one of the app's other processes ends that process alone** (`Runtime.nativeExit` under ART,
@@ -421,7 +433,7 @@ process larger (0.9 to 1.15 GB of the 1.5 GB Windows allows, against about 0.9):
 **Milestone 6, the JIT, and apps compiled ahead of time (0.1.0.248 to 0.1.0.250).** ART is the default where the Android root has it
 (`lib-art/libart.so`, on Windows: `mg_artvm_set_root`); the flag `dvm` puts an app back on Megler's VM, the flag `art`
 puts one on ART elsewhere (the qemu test runs, Android, BB10, iOS).
-- The JIT is on (`-Xusejit:true`, a 32 MB cache; the flag `art-nojit` turns it off). Its compiler is the one in
+- The JIT is on (`-Xusejit:true`, a 16 MB cache; the flag `art-nojit` turns it off). Its compiler is the one in
   `libdex2oat.so` (patch `jitlibrary`). ART 9's ARM code generator knew implicit stack-overflow checks alone, a probe that
   needs a fault delivered to ART, which Megler does not do yet: compiled code checks the stack explicitly
   (`explicitsetter`, `jitexplicit`, `explicitso`, `nosodcheck`), the boot image's too. The test app `jit` checks compiled
@@ -460,6 +472,13 @@ took 30.7 s before the first frame; the next starts 5.5-5.7 s (Megler's VM 3.95 
   The framework's DEX changes with most builds, and then every app is compiled again.
 - The JIT's code cache stays writable and executable (patch `jitrwxcreate`, `jitrwxscope`): Android 9 turned the whole
   16 MB of it for each method committed, which under Megler committed, walked and flushed all of it each time.
+- **Numbers that came as 0 (2026-12-26, patch `osrfloats`).** A method that grows hot in a loop goes on in its compiled code
+  from the middle of the loop (on-stack replacement). Android 9's stub for it on ARM gives the core registers back to the
+  caller and not `s16` to `s31`: of those the method uses, the caller's were 0 once it returned. Compiled code keeps a
+  `double` or a `float` in them over a call, so a constant of a loop's, a time or a coordinate was 0 from then on.
+  In every version since the JIT came (0.1.0.248), wherever an app's code is not compiled ahead of time: before
+  its compile is over, in a plug-in's DEX files. The test app jit's step osr-floats. Found with the data app: a player asked for
+  one and a half times the speed got 0.
 
 **Faults handed to ART, implicit checks on (2026-12-20).** ART's compiled code -- the boot image, the framework's odex, the
 apps' code and the JIT's -- checks null and the stack's end ART's own way, as on Android: a null object's first access
@@ -509,9 +528,11 @@ space), 939 6 (a 9 MB bitmap found no room), 940 3.5 (a crash in libxaac), 941 t
   global references on; Spotify no longer fills ART's table of 51200.
 - **Censuses** once a minute: the app's mappings by file and library (`mg_mmap_census`) and the threads' stacks by the
   most each used (`mg_stacks_census`); the address map (`mg_host_address_map`) where a big allocation found no room.
-- **Java threads' stacks**: ART's extra 1 MB on what a thread asks for is 768 KB (`MeglerSetNativeStackExtra`; flags
-  `art-stack-kb-<N>`, `art-stack-1m`); a thread that asked for a size, GL threads and render threads keep 1 MB. The
-  natives app's 150 levels of native and Java calls take 451 KB.
+- **Java threads' stacks**: ART's extra 1 MB on what a thread asks for is 512 KB (768 up to 0.1.0.1016), and 384 KB
+  while fewer than 384 MB of addresses are free (`MeglerSetNativeStackExtra`; flags `art-stack-kb-<N>`, `art-stack-1m`);
+  a thread that asked for a size, GL threads, render threads, Unity's and SDL's main ones keep 1 MB. The natives app's
+  150 levels of native and Java calls take 451 KB; the deepest of any app's Java threads went 244 KB (an interpreter of
+  WebAssembly, in a user's report), and 120 in fifteen apps on the HP Elite x3.
 - **Copy-on-write views** for the runtime's private mappings of files (the DEX files in APKs): no commit charge until
   written; Facebook's commit 300 MB less.
 - **Apps with 32 MB of DEX or more and a baseline profile** (Play Store, Spotify, Facebook) compiled by it (speed-profile).
@@ -550,6 +571,17 @@ space), 939 6 (a 9 MB bitmap found no room), 940 3.5 (a crash in libxaac), 941 t
   many and whose, and a fault report of a capped thread out of stack what it asked for. A capped thread that needs more
   runs out of stack: the phone's sweep of apps says whether any does.
 
+- **Less for the threads of a crowd**: once 128 threads are alive in a 32-bit process, a new one of ART's has a
+  stack of 384 KB (576 before, or 448), as the cap gives native code's (`stack_of_many`; the flag `many-threads-<N>`, 0
+  for never). Bilibili had 505 alive on a user's phone, with 255 MB of addresses in their stacks; 454 of 467 had never
+  been deeper than 32 KB, none than 80 (issue #150): some 45 MB less for it. The census counts pages touched, not how
+  far a frame reaches: with 320 KB, and 256 for native code's, the core's tests ended on their frame of 300 KB.
+
+- **ART's own small and middling mappings** (2026-12-27). Windows hands out addresses by 64 KB. An array or a string has a
+  mapping of its own from 64 KB on, not from 12 (`-XX:LargeObjectThreshold`; the flag `art-large-kb-<N>`): Subway Surfers'
+  767 of them, 29 MB, took 54, each a call to the system to make and one to let go. And the threads' tables of local
+  references, 8 KB each, come out of pieces of 512 KB (`patch-art.py`, `localtables`): 350 threads' took 22 MB. The JIT's
+  cache is 16 MB at the most, not 32: it is reserved, and committed, whole.
 - **The heap's tail** (2026-12-20, branch fbmap-1220). ART reserves its heap's capacity (-Xmx256m) whole; Facebook's
   heap never took more than 138-155 MB of it, while on 950 its largest free stretch fell to 7 MB. The heap now starts with
   Android's growth limit (-XX:HeapGrowthLimit=192m, `art-heap-limit-<MB>`, 0 for none) on a main space of 1 MB pieces
@@ -571,6 +603,9 @@ space), 939 6 (a 9 MB bitmap found no room), 940 3.5 (a crash in libxaac), 941 t
   room and nothing left to give waits for that, a quarter of a second at the most. With fewer than 160 MB of addresses
   free a first step comes before anything is refused: the same with 128 MB at the least (`mg_artvm_heap_low`). Test: the
   app gc's step "lowered".
+  Since 2026-12-27 a last step, where an allocation finds no room with that done, or with a heap whose double leaves nothing
+  to give, and no reserve of addresses is left: the heap keeps room for 24 MB more than it holds, 64 MB at the least
+  (`heap_last`). Subway Surfers ended as a picture of 3 MB found no room, 83 MB waiting behind its heap's 66.
 - **The graphics processor's keeps cut while addresses run short** (shell, GfxHost.cpp `gpuTrimForAddresses`):
   Qualcomm's driver maps the GPU's memory in 32 MB write-combined blocks that never go back (Facebook 950: 7, 238 MB).
   With the largest stretch under 32 MB, Direct2D's texture cache goes to 8 MB, the kept bitmaps to 16, no spare canvas
@@ -880,6 +915,31 @@ taken; `art-aot-check-taken`, everything is compiled and the log says of which m
 1080 classes changed in what Play Store, Instagram or TikTok Lite use of them (methods, fields, superclasses, interfaces, bodies),
 no method that would have been taken was another; up to 2897 of the app's were, all among those said to be affected.
 
+*With an image of the app's classes, and by what the app ran, too* (2026-12-28, branch bb10-1226). Nothing was taken where dex2oat makes an image of the app's classes (`--app-image-file`), nor by a profile
+that says what was called at a call (inline caches). On BlackBerry 10 each app has both, so after each update of Megler's all of their code was made anew: 640 s of a BlackBerry Leap's for seven apps. Now
+
+* what the notes say by classes and methods is worked out before the image is made, which most of the classes are thrown away for (`NameCameTo`), and the rest once the OAT file is whole;
+* of a method's code a profile says one thing, what was called at its calls. A method the compiler made by that, of its own calls or of those of what it compiled into it, is in the notes' list `again`, and is made
+  anew the next time; so is each of which the profile of now has such a word. The profile itself need not be the last compile's any more, nor what was asked for, all methods or the profile's (`speed`,
+  `speed-profile`). An app's own profile grows with each of its first starts; and its second compile, by that, takes the code of the first, which its install had: 47,859 methods of Play Store's, and the
+  file is the same to the byte as one made anew. (A method that had another compiled into it before the profile had such a word of that other's calls keeps its code: it is right, only not what the compiler might
+  make now. Play Store has none.)
+* the two OAT files, the last compile's and the one just written, are in memory where there is the room (`--megler-in-memory`; the core gives it by `mg_mem_room`, which BlackBerry 10 alone says). All of both is
+  gone over, from many places at a time, and a page of a file that is not in memory came in 0.3 to 0.9 ms: "Keep Notes" took 3 to 12 s of Play Store's compile there, and takes 0.8.
+
+Checked under qemu over the frameworks of BlackBerry's 0.1.0.53 and the next one (603 classes changed): Play Store with an image by the phone's own profile, by its APK's and then by its own, AIDA64 without either,
+TikTok Lite with its 14 splits, whose DEX files are deflated: each OAT file the same to the byte as one made anew, and by `--megler-check-taken` "0 not the same" for all. An image differs in some of its DEX
+caches' slots, which is filled first when two share one: what was found by the last compile's verification is not looked up again.
+
+| on a BlackBerry Leap (2 cores) | anew, before | taken |
+|---|---|---|
+| Play Store 55.1.15 | 115 s | 33 |
+| Reddit 2026.50.0 | 110 | 40 |
+| Google Calculator | 39 | 12 |
+| TikTok Lite and its 14 splits | 228 | 80 |
+
+A swap file for the code (`mg_aot_room_for_code`) was 13 s of the 115: it is written to the flash as the code is made and once more as it goes. A phone that says it has the memory goes without.
+
 *Ready with the package.* The first thing a phone compiled was what Megler's package itself brings: Google Play services 43 s,
 their code for every app 47, the Play Store 55 and Android's Settings 8 on the HP Elite x3 with 0.1.0.967, two and a half of the
 three and a half minutes until the Play Store could be used; and again after an update of Megler's. The APKs, the boot image and
@@ -905,6 +965,88 @@ more than one that took the last one's verification, where a class of the framew
 Parcelable since 0.1.0.968: two branches that give one or the other meet in a Parcelable now, and met in an Object before). What
 is not noted was not needed for the verdict. Per-stage times are in the log, "dex2oat's stages, in seconds: ...", under qemu and
 on the phone. A change that makes the verifier note other things must be asked itself with an altered framework.
+
+**What was left to each start to verify (2026-12-26, branches next-1226).** The flag `cpu-profile` on the HP Elite x3 (0.1.0.996): of the
+processor time of Via's start the class verifier had 16%, of Settings' 8% and ART's DEX file verifier 10%; of Telegram's first ten seconds,
+Google Play services' beside it in the process, the interpreter had 10% and the JIT's compiler 4%. Compiled apps should have none of the first
+two.
+
+* *The framework, each half without the other.* Megler's framework is two DEX files since it outgrew one (`tools/build-framework.sh`), and
+  `tools/android9-art-image.sh` compiled each by itself. A class that names what the compiler was not given is not verified there but on
+  the phone, as the app runs (state 9 in the OAT file): 1551 of the 7600 were left so, View,
+  Context, Activity, Resources, Handler and Drawable among them, and 359 of the second file could not be looked at, for their superclass is
+  in the first (TextView, FrameLayout). (An app's own classes that extend them were not: its compile has both files in sight, and
+  verifies again what it needs of them. Google Play services' in 997 say so.) The calls and fields across the two files went by
+  name each time. dex2oat gets the other files in the class loader's context now; what
+  is kept in the odex is still "&", a context ART holds nothing to (`--stored-class-loader-context=&`: patch-art.py, `storedspecial`).
+  7636 classes verify and three do not, which name what Megler leaves out; `tools/android9-art/states.py` counts them at every
+  build and ends it where more than twenty are left. Under qemu, the same but for this: Files by Google's first frame after 3.80 s in
+  place of 4.25, Telegram's 5.38 for 5.73, their main threads 8 to 10% less busy.
+* *An app's code.* A method of a class that is not verified is compiled into no caller, so the framework's facts, by which an app's
+  code is taken from its last compile, say of each class whether it verified (`framework_facts.h`). (Each app is compiled whole
+  once after the next release in any case: the compiler is another since 994.)
+* *Google Play services by their own profile.* GmsCore's code for every app was quickened, 108 MB of DEX being too much to compile whole, and
+  for a DEX file that stays in its APK that is no more than verified: all of it ran in the interpreter, with a call into the runtime
+  for each field, and the JIT compiled what ran most at each start. Its APK has a profile, as apps' do (15021 methods of
+  950,000): compiled so with Megler's package (GmsCore.odex 3.5 MB before, 10.6 now), and on the phone for a GmsCore that has updated
+  itself, where the memory allows (`gms_one`). Under qemu an app with them takes 12% less of the processor in its second start's
+  first 20 s.
+* *Android 9's own framework*, 24 MB on the class path of the platform's own apps, has an odex each now with what the verifier found
+  (0.6 MB in all; `platform-framework*.dex`): Settings' first frame 1.52 s for 2.18.
+
+An idea left: the framework's classes made, not only verified, as Android's zygote has them -- an app image beside its odex --, for the class
+linker had 8% of Via's start. It would need both DEX files in one OAT file, and would cost each app the memory of the classes it never
+asks for, unless a profile names those most apps do.
+
+**The boot class path's classes ready made (2026-12-27, branch bb10-1226).** The boot image was made without a list of classes, and dex2oat
+then puts none in but the few the runtime itself is made of (1.6 MB of `boot.art`): each app made the others again at each of its starts. Of
+the 3,428 classes Play Store makes up to its first frame (the flag `art-verbose-class`) 1,040 were the boot class path's, of Settings' 2,962
+in all 1,000; and an app's own image can hold no class below one that is not in the boot image. `tools/android9-art/boot-classes.txt` names
+2,896 now: Android 9's own `preloaded-classes` as far as they are there, and what else those two apps make where nothing runs as it is
+initialized (dex2oat runs an initializer as it makes the image, and what it found stays: the file says which class showed it). `boot.art` is
+3.7 MB, of which an app's own memory is what it writes into. Up to Play Store's first frame 44 are left of the 1,040, and Megler's key
+store step takes 60 ms under qemu for 110. The boot image being another, everything compiled against it is compiled again once.
+
+What a start makes then: of Play Store's 2,318 classes 1,218 are its own (1,034 in no profile of its APK's: see the next paragraph) and 855
+the framework's, which the idea above is about.
+
+**What an app runs here, noted (2026-12-27, branch bb10-1226; the flag `art-own-profile`, with `art-app-image`; by itself on BlackBerry 10).**
+ART's profile saver, as Android has it: twelve seconds after an app starts, the classes it has made and the methods it interpreted or had
+compiled by the JIT, added to the profile its APK brings, in `....own` beside its code (`mg_artvm.c`, `own_profile_ready`; patch-art.py,
+"ownprofile": saved at once, and under the names the opened files have). Once there is one the app is said wanted, and its next compile goes
+by it. An app whose APK brings no profile has all its code compiled as before and an image of classes now. Play Store's 1,217 classes of its
+own up to the first frame become 203, Settings' 758 in all 93; all of the first frame's, with the boot image's above, 3,428 become 1,295.
+Not measured on a phone yet.
+
+**The framework's classes ready made (2026-12-27, branch bb10-1226; the root of BlackBerry 10 alone so far).** The idea above: an app image beside each of the
+framework's two odex, of the 1,168 classes that two or more of six apps made in their first seconds (`tools/android9-art/framework-classes.txt`;
+`MEGLER_FRAMEWORK_CLASSES` for `tools/android9-art-image.sh`, which makes them, 2.4 and 0.5 MB). They need no common OAT file: a class of one
+file below a class of the other is left out, 38 of Play Store's. ART opens them by itself where they are mounted beside the odex (`mg_artvm.c`,
+`framework_images_mount`), in 1.5 ms under qemu; not for an app of the platform's own, some of whose classes are Android's under a stand-in's name. Of the
+855 framework classes of Play Store's start some 90 are made, and up to its first frame 729 classes in all of the 3,428. The flag
+`art-no-framework-image`. On Windows they would be put elsewhere than they were made for (0x4F000000), and their addresses written anew: not tried.
+
+And an app's first use of each class of the framework's no longer has ART define it once more before it finds that it is there (patch-art.py, "parentfound").
+
+**Google Play services' classes ready made (2026-12-27, branch bb10-1226; by itself on BlackBerry 10, elsewhere with the flag `art-app-image`).** The counts above are of apps
+without them. With Google's own services in the process, their code compiled as it is in the package, Play Store, Telegram and Spotify each make some 3,000 of their
+classes up to the first frame and 20,000 in 45 seconds, 19,100 of them the same in all three. Now they have an image too, beside their code for every app (`GmsCore.art`, 26 MB,
+made for 0x49000000: `mg_artvm.c`, `gms_one`, `mg_artvm_gms_mount`): 116 to 178 up to the first frame and 1,500 to 1,660 in all. Their APK's own profile would not
+do: of the 31,825 classes it names a run uses 19,300, and those are half of what it makes with nothing compiled. So the package's root may bring a profile for the very
+DEX files (`profiles/<apk_dex_id>.prof`, `tools/android9-art/profiles`), made by `class-profile.py --apk` of ART's own word on what it loads (`art-verbose-class`): the
+methods of the APK's profile, and the classes that were made. `MEGLER_READY_FLAGS=art-app-image` for `tools/android9-art-ready.sh`. ART took such an image for a
+PathClassLoader alone; megler.ServiceClassLoader is one to it here too (patch-art.py, "svcimage").
+
+**Code compiled with another framework is not taken (2026-12-29, report #395).** An app's compiled code has the framework's vtable
+indexes and field offsets in it. Android's framework is in the boot image, and every oat file has the boot image's checksum, so
+an update of Android puts them all out of date. Megler's is on the class path ahead of the app, in the oat file's class loader
+context; and where that context differs ART 9 only looks whether the app has a class of the same name as one there, says "checksum
+mismatch" and takes the file. So an app opened after an update of Megler, before Megler had compiled it again out of sight, ran
+its old code against the new framework. Clover 3.0.2, compiled under 0.1.0.1029 and opened under 0.1.0.1035, called
+`ContextWrapper.bindService` in another method's place and ended at every start; so under qemu too, at the same instruction.
+Now an oat file whose context names a file that is on the class path with another checksum is refused (patch-art.py,
+`othersrefused`), whichever loader it is for, and the app runs from its DEX files until it is compiled, as the core's log says it
+does. `tools/android9-art-others.sh` checks it.
 
 ## How to tell it worked
 

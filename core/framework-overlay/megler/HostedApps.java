@@ -663,7 +663,7 @@ public final class HostedApps {
             @Override public AssetManager getAssets() { return resources.getAssets(); }
             @Override public File getDataDir() { File data = new File(info.dataDir); data.mkdirs(); return data; }
             private File dir(String name) { File f = new File(getDataDir(), name); f.mkdirs(); return f; }
-            @Override public File getDatabasePath(String name) { return name.startsWith("/") ? new File(name) : new File(dir("databases"), name); }
+            @Override public File getDatabasePath(String name) { return name.startsWith("/") ? Context.meglerDatabaseAt(name) : new File(dir("databases"), name); }
             @Override public File getFilesDir() { return dir("files"); }
             @Override public File getCacheDir() { return dir("cache"); }
             @Override public File getDir(String name, int mode) { return dir("app_" + name); }
@@ -673,12 +673,13 @@ public final class HostedApps {
                 return f;
             }
             @Override public SharedPreferences getSharedPreferences(String name, int mode) {
-                synchronized (prefs) {
-                    SharedPreferences p = prefs.get(name);
-                    if (p == null) { p = new android.content.MeglerSharedPreferences(new File(dir("shared_prefs"), name + ".xml")); prefs.put(name, p); }
-                    return p;
-                }
+                return android.content.MeglerSharedPreferences.named(prefs, this, name);
             }
+            @Override public File getSharedPreferencesPath(String name) { return new File(dir("shared_prefs"), name + ".xml"); }
+            @Override public void meglerForgetPreferences(String name) { synchronized (prefs) { prefs.remove(name); } }
+            @Override public boolean deleteSharedPreferences(String name) { return android.content.MeglerSharedPreferences.delete(this, name); }
+            @Override public boolean moveSharedPreferencesFrom(Context from, String name) { return android.content.MeglerSharedPreferences.move(from, this, name); }
+            @Override public boolean moveDatabaseFrom(Context from, String name) { return android.content.MeglerSharedPreferences.moveFiles(from.getDatabasePath(name), getDatabasePath(name)) != -1; }
             @Override public Context createPackageContext(String other, int flags) throws PackageManager.NameNotFoundException {
                 return pkg.equals(other) ? this : super.createPackageContext(other, flags);
             }

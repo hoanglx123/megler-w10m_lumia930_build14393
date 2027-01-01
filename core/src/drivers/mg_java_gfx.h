@@ -14,6 +14,11 @@
 extern "C" {
 #endif
 
+/* The shell's numbers of web pages' pictures (mg_java_webview.c: one for each draw functor) from here on; those of a TextureView's textures are below. */
+#define MG_PAGE_PICTURES 0x40000000
+/* One of them was drawn anew (any thread). */
+void mg_java_gfx_page_drawn(void);
+
 /* The table for mg_dvm_register: every native method of the class "megler/Gfx". */
 const mg_jhle *mg_java_gfx_natives(void);
 /* Who draws. The struct is copied; NULL: nobody, and the natives do what they can without. Set it before the app's code runs. */
@@ -38,8 +43,17 @@ void mg_java_gfx_set_present_probe(bool (*due)(void), void (*probe)(const void *
 void mg_java_gfx_set_present_part(void (*fn)(const i32 part[4]));
 /* Until the frame last handed to the render thread has been shown (Gfx.frameWait): before the app's end. */
 void mg_java_gfx_frames_wait(void);
+/* A call of the shell's made on the render thread between two frames (megler_between_frames). */
+bool mg_java_gfx_between(void (MEGLER_CB *fn)(void *user), void *user);
 /* Bytes of bitmap memory now allocated and bitmaps alive, for the memory report. */
 void mg_java_gfx_stats(uint64_t *bitmap_bytes, uint32_t *bitmaps);
+/* How many pictures have been made of shapes blurred by a BlurMaskFilter (blur_kept). */
+uint32_t mg_java_gfx_blurs_made(void);
+
+/* What a RenderEffect's program may take of a frame, in nanoseconds, before it is run on fewer pixels (25 ms to begin with); 0: as long as it does. For the tests. */
+void mg_java_gfx_effect_budget(float ns);
+/* On how many pixels each way a node's (rnNew) programs are run now, of those they cover: 1 all of them, 0 none has been run on the screen. */
+float mg_java_gfx_effect_fewer(int64_t node);
 /* Whether the shell keeps pictures on the graphics processor for views to draw (megler_gfx_host.texture_frame, draw_texture). */
 bool mg_java_gfx_textures(void);
 /* Bytes the display lists of RenderNodes and Pictures now take, how many lists there are, and how many nodes. */
@@ -81,6 +95,8 @@ void mg_java_gfx_swap(void *dst, const void *src, size_t pixels);
  * G, R, A, premultiplied. No EXIF orientation is looked at.
  */
 int mg_java_gfx_picture(const void *data, size_t size, int *width, int *height);
+/* Whether a picture has alpha, by its header: a PNG by its colour type, a JPEG never; true for what is no picture of Android's. */
+bool mg_java_picture_alpha(const void *data, size_t size);
 bool mg_java_gfx_picture_decode(int decoder, const void *data, size_t size, void *pixels, int width, int height, int stride);
 /*
  * A part of a picture of w x h that `decoder` reads: its own pixels part[0], part[1] .. part[2], part[3] (left, top, right,
@@ -93,8 +109,16 @@ bool mg_java_gfx_picture_part(int decoder, const void *data, size_t size, int w,
  * format RGBX_8888), and 255 is meant. One pass over the picture then does what took one here and two there. False: none has.
  */
 void mg_java_gfx_raw_opaque(bool on);
+bool mg_java_gfx_raw_is_opaque(void);
 bool mg_java_gfx_lock_rgba(i64 bm, mg_java_gfx_bitmap *out);
 void mg_java_gfx_unlock_rgba(i64 bm);
+/*
+ * The same for native code that has a bitmap of a config of fewer bytes a pixel: two (RGB_565) or one (ALPHA_8), in memory of
+ * its own, which is put back into the bitmap as the last lock goes, where it was written. False from the second: nobody has
+ * the bitmap locked so.
+ */
+bool mg_java_gfx_lock_form(i64 bm, int bytes, mg_java_gfx_bitmap *out);
+bool mg_java_gfx_unlock_form(i64 bm);
 
 /*
  * A canvas's pixels, to be drawn into directly (the WebView's software draw: drivers/mg_java_webview.c): the canvas's bitmap

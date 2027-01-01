@@ -61,6 +61,8 @@ constexpr size_t keptAtMost = 256;
 constexpr int workersAtMost = 4;
 /// Windows' pictures made at once at most: each is a decode of Windows' own, a video's frame among them, and a phone has 1 GB.
 constexpr int thumbnailWorkersAtMost = 2;
+/// What FutureAccessList has beside a file saved, before the time it was saved at: a folder added has its name there, and no name begins so.
+const std::string savedNote = "/saved/";
 
 /// What megler.h calls an error of Windows': the broker's are Win32 errors as
 /// HRESULTs (0x80070002 for a file that is not there, on the phone tried).
@@ -129,6 +131,7 @@ struct Counts {
     Detour deleteByBroker; // not deleted through a handle at all, and the broker's DeleteAsync asked
     Detour folderNotMoved; // a folder not moved to another folder by renaming
     Detour heldByAnother;  // an open refused because something else had the file, and asked again a moment later
+    Detour madeNotGiven;   // a file made and its handle refused, asked of the file itself
 };
 Counts gCounts;
 
@@ -451,6 +454,7 @@ void StorageHost::search() {
         const auto list = winrt::Windows::Storage::AccessCache::StorageApplicationPermissions::FutureAccessList();
         for (const auto& entry : list.Entries()) {
             const std::string token = narrow(std::wstring(entry.Token)), name = narrow(std::wstring(entry.Metadata));
+            if (name.rfind(savedNote, 0) == 0) continue; // (a file saved, not a folder)
             try {
                 take(name, "a folder you added", list.GetFolderAsync(entry.Token).get(), token);
             } catch (const winrt::hresult_error& e) {
@@ -663,6 +667,7 @@ std::string StorageHost::summary() {
         {c.deleteByBroker, "not deleted through a handle, and Windows.Storage's own deleting asked for"},
         {c.folderNotMoved, "a folder not moved to another folder by renaming (the app was told EXDEV)"},
         {c.heldByAnother, "an open refused because something else had the file, and asked again a moment later"},
+        {c.madeNotGiven, "a file made and its handle refused, and asked of the file itself"},
     };
     for (const auto& d : detours)
         if (d.detour.times.load()) text += format("; %s %u times, first with 0x%08X", d.what, d.detour.times.load(), d.detour.first.load());
@@ -670,6 +675,95 @@ std::string StorageHost::summary() {
         text += format("; %u pictures of files made by Windows, %u asked for and none had (%u of them only the icon of their type)", c.thumbnails.load(),
                        c.noThumbnail.load(), c.iconOnly.load());
     return text;
+}
+
+// MARK: Files the user chose a place for
+
+std::string StorageHost::keepSaved(StorageFile const& file, std::string& why) {
+    const auto list = winrt::Windows::Storage::AccessCache::StorageApplicationPermissions::FutureAccessList();
+    try {
+        // The list holds a thousand things, and an app that exports each day fills it: the oldest file saved goes when there are two hundred.
+        std::vector<std::pair<std::string, winrt::hstring>> files;
+        for (const auto& entry : list.Entries())
+            if (std::string note = narrow(std::wstring(entry.Metadata)); note.rfind(savedNote, 0) == 0) files.emplace_back(note, entry.Token);
+        std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (size_t k = 0; k + 199 < files.size(); k++) list.Remove(files[k].second);
+        const long long now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        return narrow(std::wstring(list.Add(file, hs(savedNote + format("%016llx", now)))));
+    } catch (const winrt::hresult_error& e) {
+        why = format("Windows would not keep the way to it (0x%08X)", unsigned(e.code()));
+        return std::string();
+    }
+}
+
+StorageFile StorageHost::savedFile(const std::string& word, int& error) {
+    {
+        std::lock_guard<std::mutex> lock(savedMutex_);
+        if (const auto it = saved_.find(word); it != saved_.end()) return it->second;
+    }
+    // (As the list hands it back, on a thread of the workers': the picker's own object is the UI thread's -- add().)
+    StorageFile file{nullptr};
+    guarded("a file saved, asked of Windows' list", L"", error, [&] {
+        file = winrt::Windows::Storage::AccessCache::StorageApplicationPermissions::FutureAccessList().GetFileAsync(hs(word)).get();
+    });
+    if (file) {
+        std::lock_guard<std::mutex> lock(savedMutex_);
+        saved_.insert_or_assign(word, file);
+    } else if (!error) {
+        error = MEGLER_STORAGE_NOT_FOUND;
+    }
+    return file;
+}
+
+void* StorageHost::openSavedThunk(void*, const char* path, int flags, int kind, int* error) {
+    const std::string all = path ? path : "", word = all.substr(0, all.find('/'));
+    int why = kind == MEGLER_STORAGE_FOLDER ? MEGLER_STORAGE_NOT_A_FOLDER : MEGLER_STORAGE_OK;
+    HANDLE h = nullptr;
+    if (!why)
+        shared().run([&] {
+            const StorageFile file = shared().savedFile(word, why);
+            if (!file) return;
+            // (Made anew by the app: it is there since the user chose its place.)
+            if ((flags & MEGLER_STORAGE_CREATE) && (flags & MEGLER_STORAGE_EXCLUSIVE)) {
+                why = MEGLER_STORAGE_EXISTS;
+                return;
+            }
+            HRESULT hr = S_OK;
+            h = ownHandle(file, kind == MEGLER_STORAGE_ANY ? HAO_READ_ATTRIBUTES : accessOf(flags), hr);
+            if (!h && kind == MEGLER_STORAGE_ANY) h = ownHandle(file, HAO_READ, hr);
+            if (!h) {
+                why = errorOf(hr);
+                unknown("a file saved", L"", hr);
+                std::lock_guard<std::mutex> lock(shared().savedMutex_);
+                shared().saved_.erase(word);
+            } else if (kind == MEGLER_STORAGE_FILE && (flags & MEGLER_STORAGE_TRUNCATE)) {
+                LARGE_INTEGER none = {};
+                if (!SetFilePointerEx(h, none, nullptr, FILE_BEGIN) || !SetEndOfFile(h)) {
+                    why = errorOf(HRESULT_FROM_WIN32(GetLastError()));
+                    CloseHandle(h);
+                    h = nullptr;
+                }
+            }
+        });
+    if (error) *error = why;
+    return h;
+}
+
+bool StorageHost::removeSavedThunk(void*, const char* path, int* error) {
+    const std::string all = path ? path : "", word = all.substr(0, all.find('/'));
+    int why = MEGLER_STORAGE_OK;
+    shared().run([&] {
+        const StorageFile file = shared().savedFile(word, why);
+        if (!file) return;
+        guarded("a file saved, to be deleted", L"", why, [&] {
+            callPatiently([&] { file.DeleteAsync(StorageDeleteOption::PermanentDelete).get(); });
+            winrt::Windows::Storage::AccessCache::StorageApplicationPermissions::FutureAccessList().Remove(hs(word));
+        });
+        std::lock_guard<std::mutex> lock(shared().savedMutex_);
+        shared().saved_.erase(word);
+    });
+    if (error) *error = why;
+    return why == MEGLER_STORAGE_OK;
 }
 
 std::shared_ptr<const StorageHost::Roots> StorageHost::given() {
@@ -879,6 +973,22 @@ HANDLE StorageHost::openOnWorker(const Roots& roots, int root, const std::wstrin
         gCounts.attributesOnly.taken(refused);
         h = ownHandle(item, HAO_READ_ATTRIBUTES, hr);
         if (!h) h = ownHandle(item, HAO_READ, hr);
+    } else if ((flags & MEGLER_STORAGE_CREATE) && errorOf(refused) != MEGLER_STORAGE_EXISTS && errorOf(refused) != MEGLER_STORAGE_BUSY) {
+        // Asked to make a file, the broker refused, and the file is there: at the top of an SD card (D:\, Material Files on
+        // an Alcatel, issue #157) it was made, of no bytes, and the app told that it was not. So the file itself is asked for
+        // its handle, as Windows.Storage's own way to a file it has made. (One that was there before and may not be written
+        // is refused so, too.)
+        h = ownHandle(item, accessOf(flags), hr);
+        gCounts.madeNotGiven.taken(refused);
+        static std::atomic<int> said{0};
+        if (said.fetch_add(1) < 5)
+            shellLog::write(format("storage: \"%s\" is there after its making was refused (0x%08X); the file itself %s", narrow(shown(roots[size_t(root)].link.name, path)).c_str(),
+                                   unsigned(refused), h ? "gives its handle" : format("refuses too (0x%08X)", unsigned(hr)).c_str()));
+        if (h && (flags & MEGLER_STORAGE_TRUNCATE)) {
+            FILE_END_OF_FILE_INFO end = {};
+            SetFileInformationByHandle(h, FileEndOfFileInfo, &end, sizeof(end));
+        }
+        if (!h) hr = refused;
     } else {
         hr = refused;
     }

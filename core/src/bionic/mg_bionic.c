@@ -1,4 +1,5 @@
 /* The symbol registry, errno, guest threads' state and system properties. */
+#include "../artvm/mg_artvm.h"
 #include "mg_bionic.h"
 
 #include "../mg_core.h"
@@ -136,7 +137,15 @@ int mg_errno_of(int host_err)
 static mg_lock g_thread_lock = MG_LOCK_NAMED("the guest threads' lock");
 static u8 g_tid_used[4096];             /* a bit per thread id; ids are reused, as the kernel's are */
 static mg_gthread *g_tid_thread[32761];  /* the live thread of each id in use */
-static i32 g_tid_next = 1;
+static i32 g_tid_next = MG_APP_PID + 1;    /* (the process's own is the UI thread's: mg_gthread_set_ui) */
+static mg_gthread *volatile g_ui_thread;
+
+/* An id the app was told (mg_gthread_told_tid) as the table has it. */
+static i32 tid_of_told(i32 tid)
+{
+    mg_gthread *ui = g_ui_thread;
+    return ui && !ui->exited && tid == mg_guest_getpid() ? ui->tid : tid;
+}
 /* Who holds g_thread_lock, since when and where (the hang report): taken and let go only through these two. */
 static mg_holder g_thread_hold = MG_HOLDER_INIT;
 
@@ -151,6 +160,10 @@ static void thread_unlock(void)
     mg_holder_let_go(&g_thread_hold);
     mg_lock_release(&g_thread_lock);
 }
+
+/* The ids taken: the threads alive (a joinable one's until it is joined). Under the lock. */
+static volatile i32 g_tids_taken;
+i32 mg_gthreads_alive(void) { return g_tids_taken; }
 
 i32 mg_gthread_take_tid(mg_gthread *thread)
 {
@@ -170,6 +183,7 @@ i32 mg_gthread_take_tid(mg_gthread *thread)
         if (!(g_tid_used[t >> 3] & (1 << (t & 7)))) {
             g_tid_used[t >> 3] |= (u8)(1 << (t & 7));
             g_tid_thread[t] = thread;
+            g_tids_taken++;
             thread_unlock();
             return t;
         }
@@ -225,9 +239,9 @@ void mg_stacks_census(char *out, size_t cap)
         for (j = 0; j < 5 && used[i] > limits_kb[j]; j++) {}
         buckets[j]++;
     }
-    at += (size_t)snprintf(out + at, cap > at ? cap - at : 0, "%d threads' stacks, %u MB of addresses; by the most each has used: 32 KB or less %u, "
-                           "64 %u, 128 %u, 256 %u, 512 %u, more %u%s; the deepest", s.n, (unsigned)(reserved >> 20), buckets[0], buckets[1], buckets[2],
-                           buckets[3], buckets[4], buckets[5], unknown ? " (some the host could not say)" : "");
+    at += mg_put(out + at, cap > at ? cap - at : 0, "%d threads' stacks, %u MB of addresses; by the most each has used: 32 KB or less %u, "
+                 "64 %u, 128 %u, 256 %u, 512 %u, more %u%s; the deepest", s.n, (unsigned)(reserved >> 20), buckets[0], buckets[1], buckets[2],
+                 buckets[3], buckets[4], buckets[5], unknown ? " (some the host could not say)" : "");
     for (said = 0; said < SAY && said < s.n && at < cap; said++) {
         int best = said;
         stack_seen t;
@@ -235,26 +249,36 @@ void mg_stacks_census(char *out, size_t cap)
         for (j = said + 1; j < s.n; j++) if (used[j] > used[best]) best = j;
         t = s.v[said]; s.v[said] = s.v[best]; s.v[best] = t;
         tu = used[said]; used[said] = used[best]; used[best] = tu;
-        at += (size_t)snprintf(out + at, cap > at ? cap - at : 0, "%s %s (%d) %u KB of %u", said ? "," : "", s.v[said].name[0] ? s.v[said].name : "?",
-                               (int)s.v[said].tid, (unsigned)used[said], (unsigned)(((u8 *)s.v[said].hi - (u8 *)s.v[said].lo) >> 10));
+        at += mg_put(out + at, cap > at ? cap - at : 0, "%s %s (%d) %u KB of %u", said ? "," : "", s.v[said].name[0] ? s.v[said].name : "?",
+                     (int)s.v[said].tid, (unsigned)used[said], (unsigned)(((u8 *)s.v[said].hi - (u8 *)s.v[said].lo) >> 10));
     }
     /* (And the main thread's and the render thread's, wherever they stand.) */
     for (i = 0; i < s.n && at < cap; i++)
-        if (i >= SAY && (s.v[i].tid == 1 || !strcmp(s.v[i].name, "RenderThread")))
-            at += (size_t)snprintf(out + at, cap > at ? cap - at : 0, "; %s (%d) %u KB of %u", s.v[i].name[0] ? s.v[i].name : "?", (int)s.v[i].tid,
-                                   (unsigned)used[i], (unsigned)(((u8 *)s.v[i].hi - (u8 *)s.v[i].lo) >> 10));
+        if (i >= SAY && (s.v[i].tid == mg_proc_pid() || !strcmp(s.v[i].name, "RenderThread")))
+            at += mg_put(out + at, cap > at ? cap - at : 0, "; %s (%d) %u KB of %u", s.v[i].name[0] ? s.v[i].name : "?", (int)s.v[i].tid,
+                         (unsigned)used[i], (unsigned)(((u8 *)s.v[i].hi - (u8 *)s.v[i].lo) >> 10));
     /* (And the stacks of native code's threads made smaller than they asked for: mg_pthread.c, stack_capped.) */
     if (at + 3 < cap) {
-        char capped[300];
-        if (mg_pthread_stack_cap_said(capped, sizeof(capped))) at += (size_t)snprintf(out + at, cap - at, "; %s", capped);
+        char capped[480];
+        if (mg_pthread_stack_cap_said(capped, sizeof(capped))) at += mg_put(out + at, cap - at, "; %s", capped);
     }
     /* (And ART's threads' stacks committed as they grow: mg_pthread.c, stack_lazy_kb.) */
     if (at + 3 < cap) {
         u32 laid = 0, grown = 0;
         mg_thread_stacks_lazy(&laid, &grown);
         if (laid)
-            at += (size_t)snprintf(out + at, cap - at, "; ART's threads' stacks committed as they grow, %u so far, their top %u KB first (grown past a guard %u "
-                                   "times; the flags stack-commit-kb-<N>, stack-commit-whole)", (unsigned)laid, (unsigned)mg_pthread_stack_lazy(), (unsigned)grown);
+            at += mg_put(out + at, cap - at, "; ART's threads' stacks committed as they grow, %u so far, their top %u KB first (grown past a guard %u "
+                         "times; the flags stack-commit-kb-<N>, stack-commit-whole)", (unsigned)laid, (unsigned)mg_pthread_stack_lazy(), (unsigned)grown);
+    }
+    /* (And what those that wait have given back meanwhile: mg_thread_stack_rest.) */
+    if (at + 3 < cap) {
+        u32 now = 0, kb = 0, times = 0, failed = 0;
+        mg_thread_stacks_resting(&now, &kb, &times, &failed);
+        if (times) {
+            at += mg_put(out + at, cap - at, "; %u threads that wait have given back %u MB of theirs for now (%u times so far; the flag stack-no-rest)",
+                         (unsigned)now, (unsigned)(kb >> 10), (unsigned)times);
+            if (failed && at + 3 < cap) at += mg_put(out + at, cap - at, "; %u could not be had again whole", (unsigned)failed);
+        }
     }
     (void)deepest_kb;
     free(s.v);
@@ -270,6 +294,35 @@ void mg_gthreads_each(void (*fn)(mg_gthread *t, void *user), void *user)
     thread_unlock();
 }
 
+void mg_gthreads_doing_beside(u32 id)
+{
+    struct { u32 id; char name[32]; } of[24];
+    char part[32] = "", doing[300];
+    const char *end;
+    size_t len;
+    int i, n = 0;
+    thread_lock("mg_gthreads_doing_beside");
+    for (i = 1; i < (int)MG_COUNT(g_tid_thread) && !part[0]; i++) {
+        const mg_gthread *g = g_tid_thread[i];
+        if (g && g->sig_thread && mg_thread_number(g->sig_thread) == id) mg_strlcpy(part, g->name, sizeof(part));
+    }
+    end = strchr(part, ':');
+    len = end ? (size_t)(end - part) + 1 : strlen(part);
+    for (i = 1; i < (int)MG_COUNT(g_tid_thread) && len && n < (int)MG_COUNT(of); i++) {
+        const mg_gthread *g = g_tid_thread[i];
+        if (!g || !g->sig_thread || strncmp(g->name, part, len)) continue;
+        of[n].id = mg_thread_number(g->sig_thread);
+        mg_strlcpy(of[n++].name, g->name, sizeof(of[0].name));
+    }
+    thread_unlock();
+    for (i = 0; i < n; i++) {
+        u64 ran = 0, waited = 0;
+        if (!mg_thread_doing(of[i].id, doing, sizeof(doing))) continue;
+        mg_thread_spent(of[i].id, &ran, &waited);
+        mg_info("  %s (%u): %s; it has run %u ms and waited %u so far", of[i].name, (unsigned)of[i].id, doing, (unsigned)(ran / 1000000u), (unsigned)(waited / 1000000u));
+    }
+}
+
 /*
  * (Sent under the threads' lock, so that the thread cannot end and its record go meanwhile; mg_signal_send takes no lock of
  * the threads'. The caller's own thread is never sent to here: its handler would run under the lock.)
@@ -278,6 +331,7 @@ int mg_gthread_signal_tid(i32 tid, int sig)
 {
     mg_gthread *t, *self = mg_gthread_self();   /* (first: a thread's first call makes its record, under the lock) */
     int r;
+    tid = tid_of_told(tid);
     if (tid <= 0 || tid >= (i32)MG_COUNT(g_tid_thread)) return 3;      /* ESRCH */
     thread_lock("mg_gthread_signal_tid");
     t = g_tid_thread[tid];
@@ -306,6 +360,21 @@ mg_gthread *mg_gthread_of_tid_or_first(i32 tid)
  * here), each said to have ended and with no host thread, so that nothing sends to, stops or waits for one. The calling
  * thread's id becomes the child's pid, as a process's first thread's is on Linux, where that id is free.
  */
+/* `self`'s id is the process's from now on, where that id is free; the threads' lock held. */
+static void take_process_id(mg_gthread *self, int pid)
+{
+    if (pid <= 0 || pid >= (int)MG_COUNT(g_tid_thread) || g_tid_thread[pid] || self->tid == pid) return;
+    if (self->tid > 0 && self->tid < (i32)MG_COUNT(g_tid_thread)) {
+        g_tid_used[self->tid >> 3] &= (u8)~(1 << (self->tid & 7));
+        g_tid_thread[self->tid] = NULL;
+    }
+    self->tid = pid;
+    g_tid_used[pid >> 3] |= (u8)(1 << (pid & 7));
+    g_tid_thread[pid] = self;
+}
+
+i32 mg_gthread_told_tid(const mg_gthread *t) { return t == g_ui_thread ? mg_guest_getpid() : t->tid; }
+
 void mg_bionic_after_fork_child(int pid)
 {
     mg_gthread *self = mg_gthread_self();
@@ -318,15 +387,9 @@ void mg_bionic_after_fork_child(int pid)
         t->host = NULL;
         t->exited = 1;
     }
-    if (pid > 0 && pid < (int)MG_COUNT(g_tid_thread) && !g_tid_thread[pid] && self->tid != pid) {
-        if (self->tid > 0 && self->tid < (i32)MG_COUNT(g_tid_thread)) {
-            g_tid_used[self->tid >> 3] &= (u8)~(1 << (self->tid & 7));
-            g_tid_thread[self->tid] = NULL;
-        }
-        self->tid = pid;
-        g_tid_used[pid >> 3] |= (u8)(1 << (pid & 7));
-        g_tid_thread[pid] = self;
-    }
+    take_process_id(self, pid);
+    mg_lock_init(&self->sig_cond_lock);        /* (another thread of the parent's may have held it, to tell this one of a signal) */
+    if (g_ui_thread != self) g_ui_thread = NULL;
     thread_unlock();
     mg_signals_after_fork_child();
 }
@@ -334,6 +397,7 @@ void mg_bionic_after_fork_child(int pid)
 void mg_gthread_release_tid(i32 tid)
 {
     thread_lock("mg_gthread_release_tid");
+    if (g_tid_used[tid >> 3] & (1 << (tid & 7))) g_tids_taken--;
     g_tid_used[tid >> 3] &= (u8)~(1 << (tid & 7));
     g_tid_thread[tid] = NULL;
     thread_unlock();
@@ -399,7 +463,7 @@ void mg_gthreads_arm_breakpoints(void)
         } else {
             missed++;
             mg_warn("ld: guest thread %d did not take the hardware breakpoints: %s", (int)tids[i], mg_breakpoints_why());
-            if (used + 16 < sizeof(said)) used += (size_t)snprintf(said + used, sizeof(said) - used, "%s%d", used ? ", " : "", (int)tids[i]);
+            if (used + 16 < sizeof(said)) used += mg_put(said + used, sizeof(said) - used, "%s%d", used ? ", " : "", (int)tids[i]);
             /* Kept, for the thread that asks them again a while (bp_retry_main). */
             host[missed - 1] = host[i];
             tids[missed - 1] = tids[i];
@@ -458,20 +522,28 @@ static mg_thread *volatile g_ui_host;
 /*
  * On QNX, whose priorities are strict and whose threads of one priority take turns of 4 ms, the UI thread at nice 0 to 9 is
  * above normal, as the app in front's is on Android: the app's other threads at normal stay out of its way
- * (mg_thread_set_priority in mg_host_posix.c).
+ * (mg_thread_set_priority in mg_host_posix.c). On iOS too (mg_host_darwin.c).
  */
 void mg_gthread_set_ui(mg_gthread *t)
 {
     g_ui_host = t ? t->sig_thread : NULL;
-#if defined(__QNXNTO__)
+    if (t) {
+        thread_lock("mg_gthread_set_ui");
+        take_process_id(t, mg_proc_pid());
+        thread_unlock();
+    }
+    g_ui_thread = t;
+#if defined(__QNXNTO__) || defined(__APPLE__)
     if (t && t == mg_gthread_self()) mg_thread_set_priority(NULL, mg_gthread_level_of_nice(g_ui_host, t->nice));
 #endif
 }
 
+bool mg_gthread_is_ui(const mg_gthread *t) { return t && t == g_ui_thread; }
+
 int mg_gthread_level_of_nice(const mg_thread *host, int nice)
 {
     const int level = priority_of_nice(nice);
-#if defined(__QNXNTO__)
+#if defined(__QNXNTO__) || defined(__APPLE__)
     if (host && host == g_ui_host && nice < 10 && level < 1) return 1;
 #endif
     return host && host == g_ui_host && nice < 10 && level < 0 ? 0 : level;
@@ -483,8 +555,10 @@ void mg_gthread_set_nice(mg_gthread *t, int nice)
     if (nice < -20) nice = -20;
     if (nice > 19) nice = 19;
     t->nice = nice;
-    if (t == mg_gthread_self()) mg_thread_set_priority(NULL, mg_gthread_level_of_nice(host, nice));
-    else if (host) mg_thread_set_priority(host, mg_gthread_level_of_nice(host, nice));
+    if (t != mg_gthread_self() && !host) return;
+    /* (The UI thread's is its own for good; another's, where the host's priorities are strict, for a part of the time: mg_host.h.) */
+    if (host && host == g_ui_host) mg_thread_set_priority(t == mg_gthread_self() ? NULL : host, mg_gthread_level_of_nice(host, nice));
+    else mg_thread_set_priority_of_app(t == mg_gthread_self() ? NULL : host, mg_gthread_level_of_nice(host, nice));
 }
 
 /*
@@ -531,6 +605,58 @@ void mg_gthread_feeds_audio(void)
     }
 }
 
+/*
+ * A video player of an app's own: the library whose code writes a video's pictures into a window (ndk/mg_ndk.c). Where the host's priorities are strict, and two
+ * processors are all there is (QNX), its threads are at the display's priority from then on, nice -8, those it has and those it will make, but for one that is
+ * higher: the picture is what the user looks at. TikTok Lite puts its player's threads at -16 from the second video on, and leaves the first's at 0: beside all that
+ * the app and Google Play services begin with, the first showed five to twelve pictures a second and the second thirty (the BlackBerry Leap, 2026-12-27).
+ */
+#if defined(__QNXNTO__)
+enum { VIDEO_LIBS = 4, VIDEO_NICE = -8 };
+static mg_lib *volatile g_video_libs[VIDEO_LIBS];
+
+bool mg_gthread_of_video(const mg_lib *lib)
+{
+    int i;
+    for (i = 0; lib && i < VIDEO_LIBS; i++) if (g_video_libs[i] == lib) return true;
+    return false;
+}
+
+typedef struct video_raise {
+    const mg_lib *lib;
+    int n;
+} video_raise;
+
+static void video_raise_one(mg_gthread *t, void *user)
+{
+    video_raise *r = (video_raise *)user;
+    if (t->nice <= VIDEO_NICE || !t->start || t->exited || mg_ld_lib_of((const void *)t->start) != r->lib) return;
+    mg_gthread_set_nice(t, VIDEO_NICE);
+    r->n++;
+}
+
+void mg_gthread_feeds_video(const void *caller)
+{
+    mg_gthread *t = mg_gthread_self();
+    mg_lib *lib = mg_ld_lib_of(caller);
+    video_raise r;
+    int i;
+    if (!lib) return;
+    if (t->nice > VIDEO_NICE) mg_gthread_set_nice(t, VIDEO_NICE);
+    if (mg_gthread_of_video(lib)) return;
+    for (i = 0; i < VIDEO_LIBS && g_video_libs[i]; i++) {}
+    if (i == VIDEO_LIBS) return;
+    g_video_libs[i] = lib;
+    r.lib = lib;
+    r.n = 0;
+    mg_gthreads_each(video_raise_one, &r);
+    mg_info("video: %s writes a video's pictures into a window: its threads are at the display's priority from now on, %d of them there already", mg_ld_lib_name(lib), r.n);
+}
+#else
+bool mg_gthread_of_video(const mg_lib *lib) { (void)lib; return false; }
+void mg_gthread_feeds_video(const void *caller) { (void)caller; }
+#endif
+
 bool mg_gthread_name_of_host(const mg_thread *h, char *out, size_t cap, i32 *tid)
 {
     int i;
@@ -550,10 +676,54 @@ bool mg_gthread_name_of_host(const mg_thread *h, char *out, size_t cap, i32 *tid
     return found;
 }
 
+/*
+ * What pthread_getname_np, prctl(PR_GET_NAME) and /proc/self/task/<tid>/comm say of a Java thread. ART names its threads so
+ * (libartbase's SetThreadName) as they start and at each Thread.setName; the kernel keeps fifteen bytes, and a longer name
+ * gives its last ones where it has a dot and no '@' (a class's, a package's), else its first. Megler's own runtime told its
+ * threads' names only to its log: every one of them had the process's here.
+ */
+void mg_gthread_name_java(const mg_thread *h, const char *name)
+{
+    const size_t n = strlen(name);
+    int i;
+    if (n >= 15 && strchr(name, '.') && !strchr(name, '@')) name += n - 15;
+    if (!h) {
+        mg_strlcpy(mg_gthread_self()->name, name, 16);
+        return;
+    }
+    thread_lock("mg_gthread_name_java");
+    for (i = 1; i < (int)MG_COUNT(g_tid_thread); i++)
+        if (g_tid_thread[i] && g_tid_thread[i]->sig_thread == h) {
+            mg_strlcpy(g_tid_thread[i]->name, name, 16);
+            break;
+        }
+    thread_unlock();
+}
+
+bool mg_gthread_set_nice_of_tid(i32 tid, int nice)
+{
+    mg_gthread *t;
+    tid = tid_of_told(tid);
+    thread_lock("mg_gthread_set_nice_of_tid");
+    t = tid > 0 && tid < (i32)MG_COUNT(g_tid_thread) ? g_tid_thread[tid] : NULL;
+    if (t) mg_gthread_set_nice(t, nice);
+    thread_unlock();
+    return t != NULL;
+}
+int mg_gthread_nice_of_tid(i32 tid, int none)
+{
+    tid = tid_of_told(tid);
+    thread_lock("mg_gthread_nice_of_tid");
+    if (tid > 0 && tid < (i32)MG_COUNT(g_tid_thread) && g_tid_thread[tid]) none = g_tid_thread[tid]->nice;
+    thread_unlock();
+    return none;
+}
+
 mg_thread *mg_gthread_host_of_tid(i32 tid)
 {
     /* (A host thread's record lives as long as the process; the guest thread's goes at its join, hence the lock.) */
     mg_thread *h = NULL;
+    tid = tid_of_told(tid);
     thread_lock("mg_gthread_host_of_tid");
     if (tid > 0 && tid < (i32)MG_COUNT(g_tid_thread) && g_tid_thread[tid]) h = g_tid_thread[tid]->sig_thread;
     thread_unlock();
@@ -636,16 +806,16 @@ static MG_HOSTCB void cpu_observer(void *unused)
                               100.0 * (double)(process - last_process) / (double)span / (cores > 0 ? cores : 1), threads);
         /* (A thread with less than a hundredth of a core is not named.) */
         for (i = 0; i < n && at + 64 < sizeof(text) && (i == 0 || top[i].ns * 100 >= span); i++)
-            at += (size_t)snprintf(text + at, sizeof(text) - at, "%s %d \"%s\" %.2f", i ? "," : "", (int)top[i].tid, top[i].name, (double)top[i].ns / (double)span);
+            at += mg_put(text + at, sizeof(text) - at, "%s %d \"%s\" %.2f", i ? "," : "", (int)top[i].tid, top[i].name, (double)top[i].ns / (double)span);
         {
             u32 free_mb = 0, largest = 0, reserved = 0, committed = 0, gpu_used = 0, gpu_budget = 0, objects = 0;
-            at += (size_t)snprintf(text + at, sizeof(text) - at, "; memory: %u MB in use of %u, textures held %u MB", (unsigned)(mg_mem_usage() >> 20),
-                                   (unsigned)(mg_mem_limit() >> 20), (unsigned)(mg_gltex_held_bytes() >> 20));
+            at += mg_put(text + at, sizeof(text) - at, "; memory: %u MB in use of %u, textures held %u MB", (unsigned)(mg_mem_usage() >> 20),
+                         (unsigned)(mg_mem_limit() >> 20), (unsigned)(mg_gltex_held_bytes() >> 20));
             if (mg_host_address_space(&free_mb, &largest, &reserved, &committed) && at < sizeof(text))
-                at += (size_t)snprintf(text + at, sizeof(text) - at, ", addresses %u MB free (the largest stretch %u), %u committed", (unsigned)free_mb,
-                                       (unsigned)largest, (unsigned)committed);
+                at += mg_put(text + at, sizeof(text) - at, ", addresses %u MB free (the largest stretch %u), %u committed", (unsigned)free_mb,
+                             (unsigned)largest, (unsigned)committed);
             if (mg_egl_gpu_memory(&gpu_used, &gpu_budget) && at < sizeof(text))
-                at += (size_t)snprintf(text + at, sizeof(text) - at, ", graphics memory %u of %u MB", (unsigned)gpu_used, (unsigned)gpu_budget);
+                at += mg_put(text + at, sizeof(text) - at, ", graphics memory %u of %u MB", (unsigned)gpu_used, (unsigned)gpu_budget);
             /* (Of it, the app's OpenGL objects as ANGLE counts them: the rest is the shell's drawing, the surfaces, the driver's.) */
             if (mg_egl_objects_memory(&objects) && at < sizeof(text))
                 snprintf(text + at, sizeof(text) - at, " (the app's OpenGL objects %u)", (unsigned)objects);
@@ -702,7 +872,7 @@ static bool code_at(mg_addr a, char *out, size_t size)
 }
 
 /* One round: at most `most` threads (stacks has room for them), said while *lines is under `limit`. */
-static void stacks_round(native_stack *stacks, int most, int *lines, int limit)
+static MG_READS_STACKS void stacks_round(native_stack *stacks, int most, int *lines, int limit)
 {
     int n = 0, i, k;
 #if !MG_HOST_WINDOWS
@@ -742,15 +912,27 @@ static void stacks_round(native_stack *stacks, int most, int *lines, int limit)
         int found = 0;
         mg_addr last = 0;
         at = (size_t)snprintf(text, sizeof(text), "stacks: native thread %d \"%s\": pc ", (int)s->tid, s->name);
-        at += (size_t)snprintf(text + at, sizeof(text) - at, "%s", code_at(s->pc, where, sizeof(where)) ? where : "?");
-        at += (size_t)snprintf(text + at, sizeof(text) - at, ", lr %s; on the stack:", code_at(s->lr, where, sizeof(where)) ? where : "?");
+        at += mg_put(text + at, sizeof(text) - at, "%s", code_at(s->pc, where, sizeof(where)) ? where : "?");
+        at += mg_put(text + at, sizeof(text) - at, ", lr %s; on the stack:", code_at(s->lr, where, sizeof(where)) ? where : "?");
         for (k = 0; k < s->nwords && found < 14 && at + 64 < sizeof(text); k++) {
             mg_addr w = MG_CODE_ADDR(s->words[k]);
             if (w == last || !code_at(w, where, sizeof(where))) continue;
-            at += (size_t)snprintf(text + at, sizeof(text) - at, "%s %s", found ? "," : "", where);
+            at += mg_put(text + at, sizeof(text) - at, "%s %s", found ? "," : "", where);
             last = w;
             found++;
         }
+        mg_info("%s", text);
+        ++*lines;
+        /* (What is further up of the app's own libraries: a wait of Megler's takes most of those fourteen, and who waits was not among them -- Unity's Swappy, for its next frame.) */
+        at = (size_t)snprintf(text, sizeof(text), "stacks: native thread %d further up, the app's libraries:", (int)s->tid);
+        for (found = 0; k < s->nwords && found < 24 && at + 64 < sizeof(text); k++) {
+            const mg_addr w = MG_CODE_ADDR(s->words[k]);
+            if (w < 0x10000 || w == last || !mg_ld_is_guest_code(w) || !code_at(w, where, sizeof(where))) continue;
+            at += mg_put(text + at, sizeof(text) - at, "%s %s", found ? "," : "", where);
+            last = w;
+            found++;
+        }
+        if (!found) continue;
         mg_info("%s", text);
         ++*lines;
     }
@@ -775,22 +957,31 @@ static MG_HOSTCB void stacks_observer(void *unused)
  * stands still waits, asked for when it does: trace-stacks and trace-native-stacks are read at the start and have said
  * their lines in the first minutes -- TikTok Lite stood still at a swipe after eight (0.1.0.916), nothing of its threads
  * said by then. On a thread of its own, the caller (the shell's UI thread) not held while threads are stopped and said.
+ *
+ * Under ART the native round comes first, and then ART says its own threads' stacks, as Android has it write them for an app
+ * that does not answer (SIGQUIT, to the log): for those it has every thread come to a stop, and one that does not come to it
+ * is what the native round has said by then.
  */
 static MG_HOSTCB void stacks_now(void *unused)
 {
     enum { MOST = 256 };
+    const bool art = mg_artvm_on();
     native_stack *stacks;
     int lines = 0;
     (void)unused;
-    mg_dvm_stacks_say();
+    if (!art) mg_dvm_stacks_say();
     stacks = (native_stack *)malloc(sizeof(native_stack) * MOST);
-    if (!stacks) {
+    if (stacks) {
+        mg_info("stacks: native round now, every thread that runs guest code (asked for while the app runs)");
+        stacks_round(stacks, MOST, &lines, MOST);
+        free(stacks);
+    } else {
         mg_warn("stacks: no memory for the native threads' round");
-        return;
     }
-    mg_info("stacks: native round now, every thread that runs guest code (asked for while the app runs)");
-    stacks_round(stacks, MOST, &lines, MOST);
-    free(stacks);
+    if (art) {
+        mg_info("stacks: ART's threads now (SIGQUIT)");
+        mg_signal_waited(3);
+    }
 }
 
 void mg_bionic_stacks_now(void)
@@ -1161,7 +1352,7 @@ static size_t prof_modules_text(char *out, size_t size, const u32 *by_mod, u32 t
             if (!said[i] && by_mod[i] && (best < 0 || by_mod[i] > by_mod[best])) best = i;
         if (best < 0 || by_mod[best] * 50 < total || at + 64 >= size) break;
         said[best] = true;
-        at += (size_t)snprintf(out + at, size - at, "%s%s %u%%", found++ ? ", " : "", g_pmod[best].name, (unsigned)(by_mod[best] * 100 / total));
+        at += mg_put(out + at, size - at, "%s%s %u%%", found++ ? ", " : "", g_pmod[best].name, (unsigned)(by_mod[best] * 100 / total));
     }
     return at;
 }
@@ -1189,8 +1380,8 @@ static size_t prof_top_text(char *out, size_t size, const mg_addr *addr, const u
         if (best == PROF_SLOTS || at + 80 >= size) break;
         took[t] = best;
         m = prof_module_of(addr[best], &off);
-        at += (size_t)snprintf(out + at, size - at, "%s%s+0x%x %.1f%%", found++ ? ", " : "", m >= 0 ? g_pmod[m].name : "?", (unsigned)off,
-                               total ? 100.0 * count[best] / total : 0.0);
+        at += mg_put(out + at, size - at, "%s%s+0x%x %.1f%%", found++ ? ", " : "", m >= 0 ? g_pmod[m].name : "?", (unsigned)off,
+                     total ? 100.0 * count[best] / total : 0.0);
     }
     return at;
 }
@@ -1204,8 +1395,8 @@ static size_t prof_dump_hist(char *out, size_t size, const char *what, const mg_
         int m;
         if (!addr[i]) continue;
         m = prof_module_of(addr[i], &off);
-        at += (size_t)snprintf(out + at, size - at, "%s %s 0x%x %u\n", what, m >= 0 ? g_pmod[m].name : "?", (unsigned)(m >= 0 ? off : addr[i]),
-                               (unsigned)count[i]);
+        at += mg_put(out + at, size - at, "%s %s 0x%x %u\n", what, m >= 0 ? g_pmod[m].name : "?", (unsigned)(m >= 0 ? off : addr[i]),
+                     (unsigned)count[i]);
     }
     return at;
 }
@@ -1250,30 +1441,30 @@ static void prof_report(prof_slot *slots, double seconds, double since)
     for (i = 0; i < PROF_THREADS; i++)
         for (k = 0; k < PROF_CHAINS; k++) cap += slots[i].chain_addr[k][0] ? 64 + 64 * PROF_CALLERS : 0;
     file = (char *)mg_alloc(cap);
-    at += (size_t)snprintf(file + at, cap - at, "# Megler trace-profile, %.0f s after it began: samples by address (module, offset in it, count); "
-                                                "run: where a thread was, wait: what a thread in the system's code waited for, "
-                                                "under: the innermost frame of ANGLE's a sample was under\n", since);
+    at += mg_put(file + at, cap - at, "# Megler trace-profile, %.0f s after it began: samples by address (module, offset in it, count); "
+                                      "run: where a thread was, wait: what a thread in the system's code waited for, "
+                                      "under: the innermost frame of ANGLE's a sample was under\n", since);
     for (i = 0; i < PROF_THREADS; i++) {
         prof_slot *s = &slots[i];
         if (!s->tid) continue;
-        at += (size_t)snprintf(file + at, cap - at, "thread %d \"%s\" samples %u waits %u unknown %u\n", (int)s->tid, s->name, (unsigned)s->samples,
-                               (unsigned)s->waits, (unsigned)s->unknown);
+        at += mg_put(file + at, cap - at, "thread %d \"%s\" samples %u waits %u unknown %u\n", (int)s->tid, s->name, (unsigned)s->samples,
+                     (unsigned)s->waits, (unsigned)s->unknown);
         at += prof_dump_hist(file + at, cap - at, "run", s->run_addr, s->run_count);
         at += prof_dump_hist(file + at, cap - at, "wait", s->wait_addr, s->wait_count);
         at += prof_dump_hist(file + at, cap - at, "under", s->under_addr, s->under_count);
         /* chain <count> <module> 0x<pc> <- <module> 0x<caller> <- ...: samples in Mesa with their callers (unwound) */
-        at += (size_t)snprintf(file + at, cap - at, "chains %u of them with a caller found %u\n", (unsigned)s->chains, (unsigned)s->chains_unwound);
+        at += mg_put(file + at, cap - at, "chains %u of them with a caller found %u\n", (unsigned)s->chains, (unsigned)s->chains_unwound);
         for (k = 0; k < PROF_CHAINS && at + 64 + 64 * PROF_CALLERS < cap; k++) {
             int c;
             if (!s->chain_addr[k][0]) continue;
-            at += (size_t)snprintf(file + at, cap - at, "chain %u", (unsigned)s->chain_count[k]);
+            at += mg_put(file + at, cap - at, "chain %u", (unsigned)s->chain_count[k]);
             for (c = 0; c <= PROF_CALLERS && s->chain_addr[k][c]; c++) {
                 mg_addr off = 0;
                 int cm = prof_module_of(s->chain_addr[k][c], &off);
-                at += (size_t)snprintf(file + at, cap - at, "%s%s 0x%x", c ? " <- " : " ", cm >= 0 ? g_pmod[cm].name : "?",
-                                       (unsigned)(cm >= 0 ? off : s->chain_addr[k][c]));
+                at += mg_put(file + at, cap - at, "%s%s 0x%x", c ? " <- " : " ", cm >= 0 ? g_pmod[cm].name : "?",
+                             (unsigned)(cm >= 0 ? off : s->chain_addr[k][c]));
             }
-            at += (size_t)snprintf(file + at, cap - at, "\n");
+            at += mg_put(file + at, cap - at, "\n");
         }
     }
     {
@@ -1287,18 +1478,18 @@ static void prof_report(prof_slot *slots, double seconds, double since)
         size_t cap2 = (size_t)g_pstack_used * 40 + 4096, at2 = 0;
         char *file2 = (char *)mg_alloc(cap2), path[700];
         u32 w = 0, c;
-        at2 += (size_t)snprintf(file2 + at2, cap2 - at2, "# Megler trace-profile-stacks, %.0f s after it began: a sample a line, its thread's id, then "
-                                                         "its pc and the callers unwound (module, offset in it), innermost first\n", since);
+        at2 += mg_put(file2 + at2, cap2 - at2, "# Megler trace-profile-stacks, %.0f s after it began: a sample a line, its thread's id, then "
+                                               "its pc and the callers unwound (module, offset in it), innermost first\n", since);
         while (w < g_pstack_used && at2 + 64 * (PROF_DEPTH + 2) < cap2) {
             const u32 cnt = (u32)g_pstack[w + 1];
-            at2 += (size_t)snprintf(file2 + at2, cap2 - at2, "%u", (unsigned)g_pstack[w]);
+            at2 += mg_put(file2 + at2, cap2 - at2, "%u", (unsigned)g_pstack[w]);
             for (c = 0; c < cnt; c++) {
                 mg_addr off = 0;
                 const int cm = prof_module_of(g_pstack[w + 2 + c], &off);
-                at2 += (size_t)snprintf(file2 + at2, cap2 - at2, " %s 0x%llx", cm >= 0 ? g_pmod[cm].name : "?",
-                                        (unsigned long long)(cm >= 0 ? off : g_pstack[w + 2 + c]));
+                at2 += mg_put(file2 + at2, cap2 - at2, " %s 0x%llx", cm >= 0 ? g_pmod[cm].name : "?",
+                              (unsigned long long)(cm >= 0 ? off : g_pstack[w + 2 + c]));
             }
-            at2 += (size_t)snprintf(file2 + at2, cap2 - at2, "\n");
+            at2 += mg_put(file2 + at2, cap2 - at2, "\n");
             w += 2 + cnt;
         }
         snprintf(path, sizeof(path), "%s/profile-stacks.txt", megler_data_dir());
@@ -2000,6 +2191,40 @@ bool mg_app_threads_give_way(void)
     return give_way != 0;
 }
 
+/*
+ * A thread the layer started (mg_thread_start: a Java thread, one of the layer's own) is about to end, and it made itself a
+ * record (mg_gthread_self): the record stays, said to have ended and with no host thread, for the host's own record goes
+ * when the thread is joined. Left to point there, it was still taken for the process's first thread where the memory freed
+ * happened to read so: a signal another of the app's processes sent this one waited there for good, and the signals' pump
+ * interrupted whatever thread that memory named, every millisecond (the core's tests on a BlackBerry DTEK50). A thread of
+ * pthread_create's has put its record away before this (mg_pthread.c, thread_finish). The runtime's own end comes first.
+ */
+static void (*volatile g_runtime_thread_end)(void);
+
+static MG_HOSTCB void host_thread_ends(void)
+{
+    void **tp;
+    mg_gthread *t;
+    if (g_runtime_thread_end) g_runtime_thread_end();
+    tp = (void **)mg_guest_tp_get();
+    t = tp ? (mg_gthread *)tp[1] : NULL;
+    if (!t || t->exited) return;
+    mg_signals_thread_gone(t);
+    thread_lock("host_thread_ends");
+    t->sig_thread = NULL;
+    mg_atomic_xchg(&t->exited, 1);
+    thread_unlock();
+    mg_futex_wake(&t->exited, true);
+    /* (Nothing uses it any more: a pthread_join of it takes it, as one of a thread of pthread_create's.) */
+    mg_atomic_cas(&t->detached, 0, 2);
+}
+
+void mg_gthread_set_runtime_end(void (*fn)(void))
+{
+    g_runtime_thread_end = fn;
+    mg_thread_set_end_hook(host_thread_ends);
+}
+
 mg_gthread *mg_gthread_self(void)
 {
     void **tp = mg_tls_thread_pointer();
@@ -2007,10 +2232,12 @@ mg_gthread *mg_gthread_self(void)
     if (t) return t;
     t = (mg_gthread *)mg_alloc(sizeof(*t));
     t->tp = tp;
+    mg_lock_init(&t->sig_cond_lock);
     t->scope_now = mg_ld_scope_ptr();
     t->tid = mg_gthread_take_tid(t);
     mg_thread_stack_bounds(&t->stack_lo, &t->stack_hi);
     t->sig_thread = mg_thread_current();
+    mg_thread_set_end_hook(host_thread_ends);
     /* The process's hardware breakpoints, if a library left as the file has it was loaded (arm/mg_patch.c). */
     mg_gthread_take_breakpoints(t);
     /*
@@ -2025,11 +2252,36 @@ mg_gthread *mg_gthread_self(void)
 
 /* ------------------------------------------------------ system properties */
 
+/*
+ * Android's record of a property, laid out as its C library lays it out (bionic's struct prop_info), which is what __system_property_find gives. Libraries read one where
+ * it lies, past the functions: DexProtector's takes the value from 4 bytes into it, and was told of a device whose fingerprint is "uild.fingerprint" (WindTre 10.8) --
+ * what an app was given was the property's name alone.
+ *
+ * serial: the value's length in the top byte, below it a number two more at each change, odd while the value is being written. A value of 92 characters or more
+ * (Android has such ones for "ro." names only) lies `offset` bytes from the record, INFO_LONG says so, and the value's place has Android's words about it.
+ */
+typedef struct prop_info {
+    volatile u32 serial;
+    union {
+        char value[92];                /* PROP_VALUE_MAX */
+        struct {
+            char words[56];
+            u32 offset;
+        } at;
+    } u;
+    char name[4];                      /* the whole of it, however long */
+} prop_info;
+#define INFO_LONG 0x10000u
+static const char INFO_WORDS[] = "Must use __system_property_read_callback() to read";
+
 typedef struct prop {
-    char *name, *value;
+    prop_info *info;                   /* there for good; another one where a long value came to it or went */
+    char *value;
+    char *before;                      /* the value it had before, for who has just been given it (mg_sysprop); it goes with the next */
     struct prop *next;
 } prop;
 static prop *g_props;
+static volatile i32 g_props_serial;    /* a futex word: goes up with every property set */
 static mg_lock g_prop_lock = MG_LOCK_NAMED("the system properties' lock");
 
 /* The locks of this file a fork's child must not find held (mg_proc.c). */
@@ -2041,42 +2293,109 @@ int mg_bionic_fork_locks(mg_lock **out, int max)
     return n;
 }
 
+static prop *prop_of(const char *name)
+{
+    prop *p;
+    for (p = g_props; p && strcmp(p->info->name, name); p = p->next) {}
+    return p;
+}
+
+/* The value into the property's record: written over the one there as Android's C library does it, or into a new one (with g_prop_lock). */
+static void prop_write(prop *p, const char *name, const char *value)
+{
+    const size_t n = strlen(value), named = strlen(name) + 1;
+    const bool is_long = n >= sizeof(p->info->u.value);
+    prop_info *r = p->info;
+    if (r && !is_long && !(r->serial & INFO_LONG)) {
+        const u32 writing = r->serial | 1;
+        mg_atomic_xchg((volatile i32 *)&r->serial, (i32)writing);
+        memcpy(r->u.value, value, n + 1);
+        mg_atomic_xchg((volatile i32 *)&r->serial, (i32)((u32)n << 24 | ((writing + 1) & 0xFFFFFFu)));
+        return;
+    }
+    r = (prop_info *)mg_alloc(sizeof(*r) + named + (is_long ? n + 1 : 0));
+    memcpy(r->name, name, named);
+    if (is_long) {
+        memcpy(r->u.at.words, INFO_WORDS, sizeof(INFO_WORDS));
+        r->u.at.offset = (u32)(offsetof(prop_info, name) + named);
+        memcpy((char *)r + r->u.at.offset, value, n + 1);
+        r->serial = (u32)(sizeof(INFO_WORDS) - 1) << 24 | INFO_LONG;
+    } else {
+        memcpy(r->u.value, value, n + 1);
+        r->serial = (u32)n << 24;
+    }
+    /* (In the place of another one: a number that is not its, for who waits for a change by the property's name.) */
+    if (p->info) r->serial |= (p->info->serial + 2) & 0xFFFEu;
+    p->info = r;
+}
+
 void mg_sysprop_set(const char *name, const char *value)
 {
     prop *p;
     mg_lock_acquire(&g_prop_lock);
-    for (p = g_props; p; p = p->next) {
-        if (!strcmp(p->name, name)) {
-            free(p->value);
-            p->value = mg_strdup(value);
-            mg_lock_release(&g_prop_lock);
-            return;
-        }
+    p = prop_of(name);
+    if (p) {
+        free(p->before);
+        p->before = p->value;
+        p->value = mg_strdup(value);
+        prop_write(p, name, value);
+    } else {
+        p = (prop *)mg_alloc(sizeof(*p));
+        p->value = mg_strdup(value);
+        prop_write(p, name, value);
+        p->next = g_props;
+        g_props = p;
     }
-    p = (prop *)mg_alloc(sizeof(*p));
-    p->name = mg_strdup(name);
-    p->value = mg_strdup(value);
-    p->next = g_props;
-    g_props = p;
+    mg_atomic_add(&g_props_serial, 1);
     mg_lock_release(&g_prop_lock);
+    mg_futex_wake(&g_props_serial, true);
 }
+
+const void *mg_sysprop_info(const char *name)
+{
+    prop *p;
+    mg_lock_acquire(&g_prop_lock);
+    p = prop_of(name);
+    mg_lock_release(&g_prop_lock);
+    return p ? p->info : NULL;
+}
+
+const char *mg_sysprop_info_name(const void *info) { return ((const prop_info *)info)->name; }
+
+int mg_sysprop_read(const char *name, char value[92])
+{
+    const char *v = mg_sysprop(name);
+    if (v && strlen(v) >= 92) v = INFO_WORDS;
+    mg_strlcpy(value, v ? v : "", 92);
+    return (int)strlen(value);
+}
+
+u32 mg_sysprop_serial(const char *name)
+{
+    prop *p;
+    u32 s;
+    if (!name) return (u32)g_props_serial;
+    mg_lock_acquire(&g_prop_lock);
+    p = prop_of(name);
+    s = p ? p->info->serial : 0;
+    mg_lock_release(&g_prop_lock);
+    return s;
+}
+
+void mg_sysprop_wait(u32 any, u64 timeout_ns) { mg_gwait_as(&g_props_serial, (i32)any, timeout_ns, "a system property's change"); }
 
 const char *mg_sysprop(const char *name)
 {
     prop *p;
     const char *v = NULL;
     mg_lock_acquire(&g_prop_lock);
-    for (p = g_props; p; p = p->next) {
-        if (!strcmp(p->name, name)) {
-            v = p->value;
-            break;
-        }
-    }
+    p = prop_of(name);
+    if (p) v = p->value;
     mg_lock_release(&g_prop_lock);
     return v;
 }
 
-/* Names are immutable and entries are never removed. Capture the head under
+/* Records are never removed, nor their names changed. Capture the head under
  * the lock, then call guest code without the lock: callbacks may read or set
  * properties themselves. Properties added during traversal belong to the next call. */
 int mg_sysprop_foreach(void (*visit)(const void *, void *), void *cookie)
@@ -2086,7 +2405,7 @@ int mg_sysprop_foreach(void (*visit)(const void *, void *), void *cookie)
     mg_lock_acquire(&g_prop_lock);
     p = g_props;
     mg_lock_release(&g_prop_lock);
-    for (; p; p = p->next) visit(p->name, cookie);
+    for (; p; p = p->next) visit(p->info, cookie);
     return 0;
 }
 
@@ -2096,7 +2415,7 @@ const void *mg_sysprop_find_nth(unsigned index)
     mg_lock_acquire(&g_prop_lock);
     for (p = g_props; p && index; p = p->next) index--;
     mg_lock_release(&g_prop_lock);
-    return p ? p->name : NULL;
+    return p ? p->info : NULL;
 }
 
 /* The phone's time zone (mg_bionic.h). Kept here as well as in the property, because the properties' defaults are set later than a shell may speak. */
@@ -2106,6 +2425,7 @@ void mg_timezone_set(const char *id)
 {
     mg_strlcpy(g_timezone, id ? id : "", sizeof(g_timezone));
     mg_sysprop_set("persist.sys.timezone", g_timezone[0] ? g_timezone : "UTC");
+    mg_tz_changed();
 }
 
 const char *mg_timezone_id(void) { return g_timezone; }
@@ -2260,6 +2580,7 @@ void mg_bionic_init(void)
     if (g_inited) return;
     g_inited = true;
     default_props();
+    mg_stdio_init();
     mg_bionic_register(mg_tab_mem);
     mg_bionic_register(mg_tab_str);
     mg_bionic_register(mg_tab_wchar);
@@ -2281,12 +2602,14 @@ void mg_bionic_init(void)
     mg_bionic_register(mg_tab_regex);
     /* (The unwinder of the ABIs with DWARF unwind tables: empty for armeabi-v7a, mg_unwind.c.) */
     mg_bionic_register(mg_tab_unwind);
+    mg_bionic_register(mg_tab_more);
     mg_bionic_register(mg_tab_ndk);
     mg_bionic_register(mg_tab_native_activity);
     mg_bionic_register(mg_opensles_table());
     mg_bionic_register(mg_media_table());
     mg_bionic_register(mg_aaudio_table());
     mg_bionic_register(mg_ahb_table());
+    mg_bionic_register(mg_image_reader_table());
     mg_bionic_register(mg_sensors_table());
     mg_bionic_register(mg_java_ndk_table());
     mg_bionic_register(mg_java_picture_table());

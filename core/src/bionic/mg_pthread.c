@@ -13,6 +13,7 @@
  * (ld/mg_tls.c) and an mg_gthread, which is also its pthread_t.
  */
 #include "mg_bionic.h"
+#include "../artvm/mg_artvm.h"
 #include "../dvm/mg_dvm_internal.h"
 #include "../arm/mg_stubs.h"
 
@@ -39,6 +40,9 @@ static u64 until(const g_timespec *abs, bool monotonic)
     u64 at = ns_of(abs);
     return at > now ? at - now : 0;
 }
+
+/* A time's nanoseconds are within a second: EINVAL for another, as Linux's futex has it. */
+static bool ns_ok(const g_timespec *t) { return !t || (t->tv_nsec >= 0 && t->tv_nsec < 1000000000); }
 
 /* ------------------------------------------------------------------ mutex */
 
@@ -235,6 +239,7 @@ static int g_cond_wait(volatile i32 *c, volatile i32 *m) { return cond_wait(c, m
 static int g_cond_timedwait(volatile i32 *c, volatile i32 *m, const g_timespec *abs)
 {
     if (!abs) return cond_wait(c, m, 0, false);
+    if (!ns_ok(abs)) return G_EINVAL;
     return cond_wait(c, m, until(abs, (*c & C_MONOTONIC) != 0), true);
 }
 static int g_cond_timedwait_monotonic(volatile i32 *c, volatile i32 *m, const g_timespec *abs)
@@ -576,12 +581,18 @@ static void run_key_destructors(mg_gthread *t)
             void *v = t->keys[i];
             mg_addr dtor = g_keys[i].dtor;
             if (!v || !g_keys[i].used || t->key_seq[i] != g_keys[i].seq) continue;
+            if (!round && dtor && mg_artvm_is_code(dtor)) {
+                /* (ART's own, which ends the app for a thread it still knows, comes after the app's: one of those may be to make it unknown.) */
+                any = true;
+                continue;
+            }
             t->keys[i] = NULL;
             if (dtor) {
                 MG_GFN(void (*)(void *), dtor)(v);
                 any = true;
             }
         }
+        if (!round) mg_artvm_thread_ends();
         if (!any) break;
     }
 }
@@ -669,6 +680,7 @@ static MG_HOSTCB void thread_main(void *p)
     /* (An app's thread, which the watch of starved threads may lift: below normal from here where they give way.) */
     if (mg_app_threads_give_way()) mg_thread_runs_app_code();
     else mg_thread_set_app(t->sig_thread);
+    if (t->nice) mg_gthread_set_nice(t, t->nice);                /* (its creator's: g_create) */
     mg_ld_set_scope(t->ld_scope);
     t->scope_now = mg_ld_scope_ptr();
     /* (Made by a process that ended meanwhile: it runs none of that process's code, and stops at once, mg_signals_check.) */
@@ -798,7 +810,7 @@ u32 mg_pthread_stack_cap(void) { return g_stack_cap_kb; }
 
 /*
  * ART's threads -- Java code's: its pool threads, its binder and HandlerThreads, the Play Store's and Google Play services'
- * some 230 -- have stacks of 832 KB (ART's 768 KB for native code beside what the thread asked, artvm/mg_artvm.c), each
+ * some 230 -- had stacks of 832 KB (ART's extra for native code beside what the thread asked, artvm/mg_artvm.c), each
  * committed whole on Windows (mg_thread_whole_stack), while "by the most each has used: 32 KB or less 153, 64 38, 128 2":
  * about 190 MB of the Play Store's 1045 MB in Windows' count as it signed in to Google (0.1.0.957), where Android counts
  * the pages touched. Theirs are committed as they grow (mg_thread_stack_lazy): their top 256 KB, then as Windows' guard
@@ -853,6 +865,35 @@ static size_t stack_capped(size_t asked, const mg_lib *in)
     return cap;
 }
 
+/*
+ * And less for ART's that come once a 32-bit process has 128 threads alive: 384 KB for one that would have 576 (or 448), as the cap gives
+ * native code's. An app with that many has pools of them, which wait: Bilibili on a user's phone had 505 alive, whose stacks were 255 MB of
+ * its 2 GB of addresses, 454 of 467 of them never deeper than 32 KB and none deeper than 80, and its sign-in page found no 2 MB in one
+ * piece (issue #150): some 45 MB less for it. In 715 logs of some sixty apps (the stacks' census names each app's deepest threads) one of
+ * ART's went 828 KB, all of the 832 it then had, and the next 244, an interpreter of WebAssembly. But the census counts pages touched, and
+ * a frame may be larger than what of it is touched: 320 KB, and 256 for native code's, left no room for one of 300 KB (guest/t_basic.c,
+ * t_big_frame: Unity's texture decoder), and the core's tests ended there. A thread that asked for a size of its own keeps it.
+ */
+#define MANY_ART_KB 384
+static volatile u32 g_many = sizeof(void *) == 4 ? 128 : 0;
+static u32 g_many_made;
+static u64 g_many_bytes;
+
+void mg_pthread_set_many(u32 n) { g_many = n; }
+u32 mg_pthread_many(void) { return g_many; }
+
+static size_t stack_of_many(size_t stack, const mg_lib *in)
+{
+    const char *name = in ? mg_ld_lib_name(in) : NULL;
+    const size_t less = (size_t)MANY_ART_KB << 10;
+    if (!g_many || mg_gthreads_alive() < (i32)g_many || stack <= less || stack > ((size_t)640 << 10) || !name || strcmp(name, "libart.so")) return stack;
+    mg_lock_acquire(&g_cap_lock);
+    g_many_made++;
+    g_many_bytes += stack - less;
+    mg_lock_release(&g_cap_lock);
+    return less;
+}
+
 size_t mg_pthread_stack_cap_said(char *out, size_t cap)
 {
     size_t at = 0;
@@ -863,17 +904,41 @@ size_t mg_pthread_stack_cap_said(char *out, size_t cap)
     at += (size_t)snprintf(out, cap, "%u threads' stacks made %u KB of the up to 1 MB they asked for, %u MB less in all",
                            (unsigned)g_capped, (unsigned)g_stack_cap_kb, (unsigned)(g_capped_bytes >> 20));
     for (i = 0; i < CAP_LIBS && g_cap_by[i].n && at < cap; i++)
-        at += (size_t)snprintf(out + at, cap - at, "%s %s %u", i ? "," : " (by", g_cap_by[i].name, (unsigned)g_cap_by[i].n);
-    if (i && at < cap) at += (size_t)snprintf(out + at, cap - at, ")");
+        at += mg_put(out + at, cap - at, "%s %s %u", i ? "," : " (by", g_cap_by[i].name, (unsigned)g_cap_by[i].n);
+    if (i && at < cap) at += mg_put(out + at, cap - at, ")");
+    if (g_many_made && at < cap)
+        at += mg_put(out + at, cap - at, "; past the first %u threads alive ART's made %u KB, %u so far, %u MB less (the flag many-threads-<N>)",
+                     (unsigned)g_many, MANY_ART_KB, (unsigned)g_many_made, (unsigned)(g_many_bytes >> 20));
     mg_lock_release(&g_cap_lock);
     return at < cap ? at : cap - 1;
+}
+
+/*
+ * The stack a thread gets where its creator names no size (no attributes, or pthread_attr_init's): bionic's 1 MB -- or
+ * 512 KB in a 32-bit process of 1 GB of addresses or less (iOS: a quarter of them the system's shared cache). Chromium's
+ * WebView starts its threads with no size (base's GetDefaultThreadStackSize is 0 on Android), and with Google Play
+ * services' native ones they were some thirty of the iPad 2's 750 MB in Google's sign-in, where the addresses ran out; V8's
+ * own limit is set to match there (megler.WebViewFlags, --stack-size). A size the app asks for is given as asked.
+ */
+static size_t default_stack(void)
+{
+    static volatile size_t chosen;
+    if (!chosen) {
+        u32 all = 0;
+        size_t size = 1024 * 1024;
+        if (sizeof(void *) == 4 && mg_host_address_space(NULL, NULL, NULL, &all) && all <= 1100)
+            size = 512 * 1024;
+        chosen = size;
+    }
+    return chosen;
 }
 
 static int g_create(mg_gthread **out, const g_attr *attr, mg_addr start, void *arg)
 {
     mg_gthread *t = (mg_gthread *)mg_alloc(sizeof(*t));
     mg_thread *host = NULL;
-    size_t stack = attr && attr->stack_size ? attr->stack_size : 1024 * 1024;
+    size_t stack = attr && attr->stack_size ? attr->stack_size : default_stack();
+    mg_lock_init(&t->sig_cond_lock);
     t->start = start;
     t->arg = arg;
     /* (Its start's library's scope, else its creator's: Chrome's renderer makes its threads from libchrome.so's copy.) */
@@ -881,7 +946,10 @@ static int g_create(mg_gthread **out, const g_attr *attr, mg_addr start, void *a
         mg_lib *in = mg_ld_lib_of((const void *)start);
         const size_t asked = stack;
         t->ld_scope = in ? mg_ld_lib_scope(in) : mg_ld_scope();
-        stack = stack_capped(stack, in);
+        /* (A Java thread, made by ART in Thread.nativeCreate: the process's whose Java code starts it, as Megler's own runtime has it. Its native
+           code's own threads are that by their scope.) */
+        if (in && mg_artvm_is_code(start)) t->java_home = mg_bionic_code_process();
+        stack = stack_of_many(stack_capped(stack, in), in);
         if (stack != asked) t->stack_asked_kb = (u32)(asked >> 10);
         t->stack_lazy_kb = stack_lazy_kb(in);
     }
@@ -896,6 +964,17 @@ static int g_create(mg_gthread **out, const g_attr *attr, mg_addr start, void *a
         const mg_gthread *self = mg_gthread_self();
         t->sig_blocked = self->sig_blocked;
         t->sig_blocked_rt = self->sig_blocked_rt;
+#if defined(__QNXNTO__)
+        /*
+         * And its creator's nice value, as Linux has it (a Java thread sets its own as it starts, ART's doing). TikTok Lite's thread of a video's decoder, at an audio
+         * thread's -16, makes four that do the work: at normal they had a fifth of the processors a second after the start, with everything else the app and Google
+         * Play services were at, and the video five pictures a second (the BlackBerry Leap, 2026-12-27). Not the UI thread's: its is the system's own doing for the
+         * app in front (mg_java.c). On Windows a thread above normal runs before every other as long as it likes: not there.
+         */
+        if (!mg_gthread_is_ui(self)) t->nice = self->nice;
+        /* (A thread of a video player's library: mg_bionic.c.) */
+        if (t->nice > -8 && mg_gthread_of_video(mg_ld_lib_of((const void *)start))) t->nice = -8;
+#endif
     }
     t->tid = mg_gthread_take_tid(t);
     /* Before the thread runs: pthread_create's caller may use the id at once, and so may the new thread. */
@@ -925,6 +1004,8 @@ static int g_create(mg_gthread **out, const g_attr *attr, mg_addr start, void *a
         mg_gthread_release_tid(t->tid);
         free(t);
         *out = NULL;
+        /* (Where its stack found no room, what holds the addresses: at most twice a minute, mg_host_address_map.) */
+        mg_host_address_map("a thread's stack found no room", false);
         return G_EAGAIN;
     }
     mg_thread_detach(host);
@@ -991,18 +1072,18 @@ static int g_detach(mg_gthread *t)
 
 static mg_gthread *g_self(void) { return mg_gthread_self(); }
 static int g_equal(mg_gthread *a, mg_gthread *b) { return a == b; }
-static int g_gettid_np(mg_gthread *t) { return t ? t->tid : -1; }
-static int g_gettid(void) { return mg_gthread_self()->tid; }
+static int g_gettid_np(mg_gthread *t) { return t ? mg_gthread_told_tid(t) : -1; }
+static int g_gettid(void) { return mg_gthread_told_tid(mg_gthread_self()); }
 
 static int g_attr_init(g_attr *a)
 {
     memset(a, 0, sizeof(*a));
-    a->stack_size = 1024 * 1024;
+    a->stack_size = default_stack();
     a->guard_size = MG_PAGE;
     return 0;
 }
 static int g_attr_destroy(g_attr *a) { (void)a; return 0; }
-static int g_attr_setdetachstate(g_attr *a, int state) { a->flags = state ? (a->flags | 1) : (a->flags & ~1u); return 0; }
+static int g_attr_setdetachstate(g_attr *a, int state) { if (state != 0 && state != 1) return G_EINVAL; a->flags = state ? (a->flags | 1) : (a->flags & ~1u); return 0; }
 static int g_attr_getdetachstate(const g_attr *a, int *state) { *state = a->flags & 1; return 0; }
 static int g_attr_setstacksize(g_attr *a, size_t size)
 {
@@ -1048,13 +1129,24 @@ static int g_getattr_np(mg_gthread *t, g_attr *a)
 
 static int g_setname_np(mg_gthread *t, const char *name)
 {
-    if (t && name) mg_strlcpy(t->name, name, sizeof(t->name));
+    if (t && name) {
+        mg_strlcpy(t->name, name, sizeof(t->name));
+        if (t->host || t == mg_gthread_self()) mg_thread_told(t == mg_gthread_self() ? NULL : t->host, t->name);
+#if defined(__QNXNTO__)
+        /*
+         * (ART's helpers of the collector have work in its pauses alone, which every thread waits for: mg_thread_stops_others. And its sampler of the threads' stacks, the flag art-trace-<from>-<to>'s,
+         * at the priority of those it samples came to a processor once in 170 ms while an app started: what ran meanwhile was put down to whatever had stood on the stacks before.)
+         */
+        if ((!strncmp(name, "Heap thread poo", 15) || !strncmp(name, "Sampling Profil", 15)) && (t->host || t == mg_gthread_self())) mg_thread_set_priority(t == mg_gthread_self() ? NULL : t->host, 3);
+#endif
+    }
     return 0;
 }
 static int g_getname_np(mg_gthread *t, char *buf, size_t n)
 {
     if (!t) return G_ESRCH;
-    mg_strlcpy(buf, t->name, n);
+    if (n < 16) return GE_RANGE;
+    mg_gthread_told_name(t, buf, n);
     return 0;
 }
 static int g_kill(mg_gthread *t, int sig) { return mg_signal_send(t, sig); }

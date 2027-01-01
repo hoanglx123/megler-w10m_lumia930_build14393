@@ -523,6 +523,52 @@ static void test_large(bool nonblocking_writer)
     free(buf);
 }
 
+/*
+ * What nobody has touched since it was mapped, sent: zeroes, as the app's own reading finds there (bionic/mg_libc_mem.c,
+ * before_system_read). Java's heap is mapped so, and an array is sent as it was made.
+ */
+static void test_send_untouched(void)
+{
+    typedef void *(*mmap_fn)(void *, size_t, int, int, int, u64);
+    typedef int (*munmap_fn)(void *, size_t);
+    enum { SIZE = 1 << 20, LEN = 50000 };
+    mmap_fn mmap_ = (mmap_fn)mg_bionic_find("mmap64");
+    munmap_fn munmap_ = (munmap_fn)mg_bionic_find("munmap");
+    u8 *p, *buf = (u8 *)mg_alloc(LEN);
+    u32 sent = 0, got = 0, i;
+    int a, b, fd = mg_fd_shm_create("dalvik-lazy send", SIZE);
+    bool zero = true;
+    say("network: what nobody has touched since it was mapped, sent");
+    CHECK(fd >= 0 && mmap_ && munmap_ && tcp_pair(&a, &b));
+    if (fd < 0 || !mmap_ || !munmap_ || b < 0) goto out;
+    mg_mmap_set_zero_lazy(1);
+    p = (u8 *)mmap_(NULL, SIZE, 3 /* PROT_READ, PROT_WRITE */, 2 /* MAP_PRIVATE */, fd, 0);
+    mg_mmap_set_zero_lazy(-1);
+    CHECK(p && p != (u8 *)(mg_addr)-1);
+    if (p && p != (u8 *)(mg_addr)-1) {
+        while (sent < LEN) {
+            const i32 n = N.send(a, p + 100000 + sent, LEN - sent, 0);
+            if (n <= 0) break;
+            sent += (u32)n;
+        }
+        N.shutdown(a, 1);
+        while (got < LEN) {
+            const i32 n = N.recv(b, buf + got, LEN - got, 0);
+            if (n <= 0) break;
+            got += (u32)n;
+        }
+        for (i = 0; i < got; i++) if (buf[i]) zero = false;
+        say("  %u bytes sent, %u came, %s", sent, got, zero ? "zeroes all" : "not all zeroes");
+        CHECK(sent == LEN && got == LEN && zero);
+        munmap_(p, SIZE);
+    }
+    N.close(a);
+    N.close(b);
+out:
+    if (fd >= 0) N.close(fd);
+    free(buf);
+}
+
 /* ------------------------------------------------------- shutdown and EOF */
 
 static void test_shutdown(void)
@@ -585,7 +631,8 @@ static void test_shutdown(void)
  * Whether a refusal reaches a plain socket of this machine's own now, with nothing of the layer: 1 or 0. Linux tells each. Windows sends
  * no ICMP "port unreachable" at all for a minute or two now and then, on loopback too, and why is not known: 0 of 127 told between
  * 07:44:42 and 07:46:05 on 2026-12-24, half of that time on a PC at rest, while the messages it counts as sent (netstat -s -p icmp) stood
- * still; 1086 of 1086 just before and 14071 of 14071 just after (Windows 11 26300).
+ * still; 1086 of 1086 just before and 14071 of 14071 just after (Windows 11 26300). None again from 13:33 on, for minutes, on 2026-12-27.
+ * And in between it tells about a hundred in half a second, of all programs' together, and no more until the next half.
  */
 #ifdef _WIN32
 /* (Declared by hand: this file has no winsock2.h. The layer has started it.) */
@@ -601,7 +648,7 @@ extern int __stdcall WSAGetLastError(void);
 static int plain_refusal(void)
 {
     uintptr_t c = socket(2, 2, 17), d = socket(2, 2, 17);        /* AF_INET, SOCK_DGRAM, IPPROTO_UDP */
-    u32 ms = 200;
+    u32 ms = 20;
     int len = 16, told = 0;
     u8 a[16] = { 2, 0, 0, 0, 127, 0, 0, 1 };
     char b;
@@ -613,6 +660,11 @@ static int plain_refusal(void)
     closesocket(c);
     return told;
 }
+#elif MG_HOST_WINDOWS
+/* (The core of a desktop build is an ELF of its own, which has none of these: the test program beside it asks, in
+   host/win32/mg_tests_ask.c. It said "told" here unasked until 2026-12-27, and the test failed in each such minute.) */
+MG_HOSTAPI int mg_test_plain_refusal(void);
+static int plain_refusal(void) { return mg_test_plain_refusal(); }
 #else
 static int plain_refusal(void) { return 1; }
 #endif
@@ -739,16 +791,21 @@ static void test_udp(void)
      * A socket with a peer of its own whose port nobody listens on hears of the refusal: its next receive fails with
      * ECONNREFUSED, as Linux's does -- a QUIC client then goes over to TCP at once instead of waiting out its handshake.
      *
-     * Windows does not always send the notice (plain_refusal above), and then nobody hears it. One that comes is there within
-     * a millisecond. So up to forty tries of a fifth of a second, a new port each, and after each that heard nothing a plain
-     * socket's of Windows' own asked the same: a layer that keeps the refusal to itself fails where Windows tells that one.
+     * Windows does not always send the notice (plain_refusal above), and then nobody hears it: two hundred a second at most, of all
+     * programs together, and for minutes none. One that comes is there within a millisecond. So up to forty tries of a fifth of
+     * a second, a new port each, and with each that heard nothing a plain socket's of Windows' own asked the same: a layer that
+     * keeps the refusal to itself fails where Windows tells that one. The one that is asked second has the better chance of a
+     * notice while they are few (once the plain one was told five times of five, and this one never), so they take turns.
      */
     {
         u8 sa_c[16];
         t_timeval tv = { 0, 200000 };
-        int r = 0, e = 0, tries = 0, told = 0;
+        int r = 0, e = 0, tries = 0, told = 0, plain = 0, late = 0;
         do {
-            int c = N.socket(AF_INET_, SOCK_DGRAM_, 0), d = N.socket(AF_INET_, SOCK_DGRAM_, 0);
+            int c, d;
+            if (tries & 1) plain = plain_refusal();
+            c = N.socket(AF_INET_, SOCK_DGRAM_, 0);
+            d = N.socket(AF_INET_, SOCK_DGRAM_, 0);
             CHECK(c >= 0 && d >= 0 && N.bind(d, sa_c, sa4(sa_c, k_lo4, 0)) == 0);
             len = sizeof(sa_c);
             CHECK(N.getsockname(d, sa_c, &len) == 0 && port_of(sa_c) > 0);
@@ -757,10 +814,15 @@ static void test_udp(void)
             CHECK(N.setsockopt(c, SOL_SOCKET_, SO_RCVTIMEO_, tv, sizeof(tv)) == 0);
             r = N.recv(c, buf, sizeof(buf), 0);
             e = err();
+            if (r == -1 && e == GE_AGAIN) {
+                if (!(tries & 1)) plain = plain_refusal();
+                told += plain;
+                late += N.recv(c, buf, sizeof(buf), MSG_DONTWAIT_) == -1 && err() == GE_CONNREFUSED;
+            }
             N.close(c);
-            if (r == -1 && e == GE_AGAIN) told += plain_refusal();
         } while (++tries < 40 && told < 5 && r == -1 && e == GE_AGAIN);
-        say("  a peer of its own that nobody listens for: the receive %d, errno %d, at try %d", r, r < 0 ? e : 0, tries);
+        say("  a peer of its own that nobody listens for: the receive %d, errno %d, at try %d; a plain socket told %d times, this one %d times after its wait", r, r < 0 ? e : 0, tries,
+            told, late);
         if (r == -1 && e == GE_AGAIN && tries == 40 && told < 5)
             say("  (not checked: this Windows told a plain program's socket of %d such refusals in %d, too)", told, tries);
         else CHECK(r == -1 && e == GE_CONNREFUSED);
@@ -989,8 +1051,10 @@ static void test_waiting(void)
     poke_and_poll(p, 2, efd, true, "the eventfd");
     CHECK(N.read(efd, &drained, 8) == 8 && drained == 1);
 
-    /* select: the same three, the socket readable; the timeout says what was left. */
+    /* select: the same three, the socket readable; the timeout says what was left. (There by then: BlackBerry 10's loopback takes a moment, and the pipe to be
+       written to would end the select before.) */
     CHECK(N.send(a, "s", 1, 0) == 1);
+    CHECK(N.poll(p, 1, 2000) == 1);
     top = b > fds[0] ? b : fds[0];
     top = top > efd ? top : efd;
     memset(rd, 0, sizeof(rd));
@@ -1061,6 +1125,35 @@ static void test_waiting(void)
 }
 
 /* ----------------------------------------------------- the app's own: AF_UNIX */
+
+/* A sender's SO_SNDBUF: Linux keeps twice what was asked and 4608 at the least, and so much sent and not yet read holds the sender up, the other way free. */
+static void test_unix_room(void)
+{
+    static u8 much[3 * 8000];
+    mg_pollfd p;
+    int sv[2], v, k;
+    u32 len;
+    say("network: a sender's buffer holds it up");
+    CHECK(N.socketpair(AF_UNIX_, SOCK_STREAM_, 0, sv) == 0);
+    for (k = 0; k < 4; k++) {
+        static const int SET[4][3] = { { SO_RCVBUF_, 1999, 3998 }, { SO_RCVBUF_, 1, 2304 }, { SO_SNDBUF_, 100, 4608 }, { SO_SNDBUF_, 3998, 7996 } };
+        v = SET[k][1];
+        CHECK(N.setsockopt(sv[0], SOL_SOCKET_, SET[k][0], &v, 4) == 0);
+        v = 0;
+        len = 4;
+        CHECK(N.getsockopt(sv[0], SOL_SOCKET_, SET[k][0], &v, &len) == 0 && v == SET[k][2]);
+    }
+    p.fd = sv[0];
+    p.events = POLLOUT_;
+    CHECK(N.poll(&p, 1, 0) == 1 && p.revents == POLLOUT_);
+    CHECK(N.send(sv[0], much, sizeof(much), MSG_DONTWAIT_) == 7996);
+    CHECK(N.send(sv[0], much, 1, MSG_DONTWAIT_) == -1 && err() == GE_AGAIN && N.poll(&p, 1, 0) == 0);
+    CHECK(N.send(sv[1], much, sizeof(much), MSG_DONTWAIT_) == (int)sizeof(much));
+    CHECK(N.recv(sv[1], much, 1000, 0) == 1000 && N.poll(&p, 1, 0) == 1);
+    CHECK(N.send(sv[0], much, sizeof(much), MSG_DONTWAIT_) == 1000);
+    N.close(sv[0]);
+    N.close(sv[1]);
+}
 
 static void test_unix(void)
 {
@@ -1355,7 +1448,7 @@ static void test_names(void)
     CHECK_INT(N.getaddrinfo("localhost", NULL, &hints, &res), EAI_BADFLAGS_);
     hints.ai_flags = 0;
     CHECK_INT(N.getaddrinfo("localhost", "no-such-service", &hints, &res), EAI_SERVICE_);
-    CHECK(!strcmp(N.gai_strerror(EAI_NONAME_), "Name or service not known") && res == NULL);
+    CHECK(!strcmp(N.gai_strerror(EAI_NONAME_), "hostname nor servname provided, or not known") && res == NULL);
     /* getnameinfo: numbers, and the name of the loopback without asking anyone. */
     sa4(sa, k_lo4, 443);
     CHECK(N.getnameinfo(sa, 16, host, sizeof(host), serv, sizeof(serv), NI_NUMERICHOST_ | NI_NUMERICSERV_) == 0 && !strcmp(host, "127.0.0.1") && !strcmp(serv, "443"));
@@ -1368,7 +1461,7 @@ static void test_names(void)
     CHECK(N.inet_pton(AF_INET6_, "::", a6) == 1 && N.inet_ntop(AF_INET6_, a6, text, sizeof(text)) && !strcmp(text, "::"));
     CHECK(N.inet_pton(AF_INET6_, "::1", a6) == 1 && N.inet_ntop(AF_INET6_, a6, text, sizeof(text)) && !strcmp(text, "::1"));
     CHECK(N.inet_pton(AF_INET6_, "1:::2", a6) == 0 && N.inet_pton(AF_INET6_, "12345::", a6) == 0 && N.inet_pton(AF_INET6_, "1:2:3:4:5:6:7:8:9", a6) == 0);
-    CHECK(N.inet_pton(AF_INET_, "10.20.30.40", a4) == 1 && a4[0] == 10 && a4[3] == 40 && N.inet_pton(AF_INET_, "1.2.3", a4) == 0 && N.inet_pton(AF_INET_, "01.2.3.4", a4) == 0);
+    CHECK(N.inet_pton(AF_INET_, "10.20.30.40", a4) == 1 && a4[0] == 10 && a4[3] == 40 && N.inet_pton(AF_INET_, "1.2.3", a4) == 0 && N.inet_pton(AF_INET_, "01.2.3.4", a4) == 1);
     CHECK(N.inet_pton(99, "1.2.3.4", a4) == -1 && err() == GE_AFNOSUPPORT);
     CHECK(N.inet_ntop(AF_INET6_, a6, text, 3) == NULL && err() == GE_NOSPC);
     CHECK(N.inet_aton("127.1", &v4) == 1 && ((const u8 *)&v4)[0] == 127 && ((const u8 *)&v4)[3] == 1);
@@ -1429,6 +1522,17 @@ static bool dns_ready(int fd)
     p.events = POLLIN_;
     p.revents = 0;
     return N.poll(&p, 1, 20000) == 1 && (p.revents & POLLIN_);
+}
+
+/* What this machine's resolver says of a name that cannot be there, as the rcode Android's DnsResolver has for it. */
+#define NO_SUCH_NAME "megler-no-such-name.invalid"
+static int no_such_name(void)
+{
+    mg_sockaddr *addrs = NULL;
+    int count = 0;
+    const int said = mg_net_resolve(NO_SUCH_NAME, 0, 0, &addrs, &count, NULL);
+    free(addrs);
+    return said == MG_EAI_NONAME ? 3 : said == MG_EAI_NODATA || said == MG_EAI_OK ? 0 : 2;
 }
 
 static const u8 k_localhost_wire[] = { 9, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't', 0 };
@@ -1522,15 +1626,20 @@ static void test_dns_resolver(void)
         R.cancel(fd);
         CHECK(N.fcntl(fd, F_GETFD_, 0) == -1 && err() == EBADF_);
     }
-    /* A name no resolver knows (.invalid, RFC 6761): NXDOMAIN, where this machine's resolver says so (without a network,
-       Linux's says it cannot tell: SERVFAIL, said and not counted). */
-    fd = R.nquery(0, "megler-no-such-name.invalid", NS_IN_, NS_A_, 0);
-    CHECK(fd >= 0);
-    if (fd >= 0) {
-        rcode = -1;
-        n = R.nresult(fd, &rcode, ans, sizeof(ans));
-        if (n > 12 && rcode == 2) say("network: (this machine's resolver could not tell whether megler-no-such-name.invalid exists: SERVFAIL, not counted)");
-        else CHECK(n > 12 && rcode == 3 && be16(ans + 6) == 0 && (be16(ans + 2) & 0xF) == 3);
+    /* A name no resolver knows (.invalid, RFC 6761): what this machine's own says of it, asked before and after, for that may change meanwhile. NXDOMAIN as a rule; without a network
+       Linux's cannot tell (SERVFAIL), and there are networks whose resolver has the name there without an address (NOERROR, no records). */
+    {
+        const int before = no_such_name();
+        fd = R.nquery(0, NO_SUCH_NAME, NS_IN_, NS_A_, 0);
+        CHECK(fd >= 0);
+        if (fd >= 0) {
+            int after;
+            rcode = -1;
+            n = R.nresult(fd, &rcode, ans, sizeof(ans));
+            after = no_such_name();
+            if (rcode != 3) say("network: (this machine's resolver has no NXDOMAIN for %s: rcode %d before, %d after, %d through Android's)", NO_SUCH_NAME, before, after, rcode);
+            CHECK(n > 12 && (rcode == before || rcode == after) && be16(ans + 6) == 0 && (be16(ans + 2) & 0xF) == rcode);
+        }
     }
     /* The answers to outcomes a resolver gives only now and then, made as the descriptor's are. */
     {
@@ -2472,6 +2581,7 @@ int mg_net_tests_run(mg_test_sink sink, void *user, int *checks)
     test_accept_timeout();
     test_large(false);
     test_large(true);
+    test_send_untouched();
     test_shutdown();
     test_udp();
     test_ping();
@@ -2480,6 +2590,7 @@ int mg_net_tests_run(mg_test_sink sink, void *user, int *checks)
     test_waiting();
     test_targeted_wake();
     test_unix();
+    test_unix_room();
     test_unix_rights();
     test_names();
     test_dns_resolver();

@@ -183,17 +183,18 @@ void *mg_sys_mem_map(uint32_t entry, uint32_t off_lo, uint32_t off_hi, uint32_t 
 /*
  * vm_map's copy: the view's pages are the entry's until one is written, then a copy of the view's own, and the entry keeps
  * its bytes -- Linux's MAP_PRIVATE of a memfd. With no access until protected (the current protection none, the most the
- * entry allows), at the address asked or not at all.
+ * entry allows), at the address asked or not at all: where nothing is, or `over` what is there.
  */
-void *mg_sys_mem_map_at(uint32_t entry, uint32_t off_lo, uint32_t off_hi, uint32_t size, void *at, int copy)
+void *mg_sys_mem_map_at(uint32_t entry, uint32_t off_lo, uint32_t off_hi, uint32_t size, void *at, int copy, int over)
 {
+    const int where = VM_FLAGS_FIXED | (over ? VM_FLAGS_OVERWRITE : 0);
     vm_address_t a = (vm_address_t)at;
     vm_offset_t off = (vm_offset_t)(((uint64_t)off_hi << 32) | off_lo);
-    kern_return_t kr = vm_map(mach_task_self(), &a, size, 0, VM_FLAGS_FIXED, (mem_entry_name_port_t)entry, off, copy ? TRUE : FALSE, VM_PROT_NONE,
+    kern_return_t kr = vm_map(mach_task_self(), &a, size, 0, where, (mem_entry_name_port_t)entry, off, copy ? TRUE : FALSE, VM_PROT_NONE,
                               VM_PROT_ALL, VM_INHERIT_NONE);
     if (kr != KERN_SUCCESS) {
         a = (vm_address_t)at;
-        kr = vm_map(mach_task_self(), &a, size, 0, VM_FLAGS_FIXED, (mem_entry_name_port_t)entry, off, copy ? TRUE : FALSE, VM_PROT_NONE,
+        kr = vm_map(mach_task_self(), &a, size, 0, where, (mem_entry_name_port_t)entry, off, copy ? TRUE : FALSE, VM_PROT_NONE,
                     VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_NONE);
     }
     if (kr != KERN_SUCCESS) return NULL;
@@ -264,6 +265,31 @@ uint64_t mg_sys_resident(void)
     mach_msg_type_number_t count = TASK_BASIC_INFO_COUNT;
     if (task_info(mach_task_self(), TASK_BASIC_INFO, (task_info_t)&info, &count) != KERN_SUCCESS) return 0;
     return (uint64_t)info.resident_size;
+}
+
+uint64_t mg_sys_available(void)
+{
+    int level = 0;
+    size_t len = sizeof(level);
+    if (sysctlbyname("kern.memorystatus_level", &level, &len, NULL, 0) != 0 || level <= 0 || level > 100) return 0;
+    return mg_sys_physical_memory() / 100 * (uint64_t)level;
+}
+
+int mg_sys_region_filename(uint32_t address, char *buf, uint32_t size)
+{
+    static int (*region_filename)(int, uint64_t, void *, uint32_t);
+    static int looked;
+    int n;
+    if (!looked) {
+        region_filename = (int (*)(int, uint64_t, void *, uint32_t))dlsym(RTLD_DEFAULT, "proc_regionfilename");
+        looked = 1;
+    }
+    if (!region_filename || !size) return 0;
+    n = region_filename(getpid(), (uint64_t)address, buf, size);
+    if (n <= 0) return 0;
+    if ((uint32_t)n >= size) n = (int)size - 1;
+    buf[n] = 0;
+    return n;
 }
 
 int mg_sys_fmt_i32(char *out, uint32_t n, const char *spec, uint32_t v) { return snprintf(out, n, spec, v); }

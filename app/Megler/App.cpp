@@ -16,20 +16,26 @@
 #include "auto/AutoRun.h"
 #include "library/Library.h"
 #include "player/AudioHost.h"
+#include "player/GfxHost.h"
 #include "player/MediaControls.h"
+#include "player/NotificationHost.h"
 #include "player/NetworkState.h"
+#include "player/PermissionHost.h"
 #include "player/PhoneEvents.h"
 #include "player/PhoneState.h"
 #include "player/NfcHost.h"
 #include "player/PlayService.h"
 #include "player/Session.h"
+#include "player/SystemHost.h"
 #include "shell/AppPackage.h"
 #include "shell/CardProbe.h"
 #include "shell/ExtendedExecution.h"
+#include "shell/HoldTask.h"
 #include "shell/Files.h"
 #include "shell/LogMirror.h"
 #include "shell/PicturesDiag.h"
 #include "shell/Platform.h"
+#include "shell/WindowShape.h"
 #include "shell/Report.h"
 #include "shell/Settings.h"
 #include "shell/ShellLog.h"
@@ -43,6 +49,8 @@
 
 #include <chrono>
 #include <exception>
+#include <system_error>
+#include <thread>
 
 using namespace winrt;
 using namespace winrt::Windows::ApplicationModel;
@@ -94,6 +102,7 @@ struct App : ApplicationT<App, Markup::IXamlMetadataProvider> {
     std::shared_ptr<ui::AppShell> shell_;
     /// Suspending was heard, and nothing since that says that the process runs again (goesOn).
     std::atomic<bool> suspended_{false};
+    winrt::Windows::UI::Core::CoreDispatcher dispatcher_{nullptr}; // the window's
     bool contentMade_ = false;
     /// The core and the library, made once: by the window's content, or without a window for another app's request
     /// (player/PlayService.h), whichever comes first.
@@ -152,43 +161,7 @@ struct App : ApplicationT<App, Markup::IXamlMetadataProvider> {
         } catch (const hresult_error&) {
         }
 
-        Suspending([this](auto&&, SuspendingEventArgs const& e) {
-            shellLog::write("app: suspending");
-            suspended_ = true;
-            // (From now until it resumes Megler's waits do not count the time: shell/ExtendedExecution.h, Stopwatch.)
-            extendedExecution::setSuspended(true);
-            soundSaid("as the app is suspended");
-            session::setSuspended(true);
-            if (shell_) shell_->suspending();
-            // Windows freezes the app as it is: a database lock it held would keep the other apps' Play services waiting
-            // until it came back (YouTube, suspended 16 s after its start with one, had every other app told "database is
-            // locked" for three hours: a user's Lumia 950, 696). From here until the app resumes none of its threads begins
-            // to read or write a database, and those in the middle of it are waited for. Windows says when this handler is
-            // to be done (some five seconds from now on a phone), and may end an app that is not: the databases get what is
-            // left of that once three seconds are kept for the rest of the handler (the files' second and the logs), no
-            // less than the second they had before and no more than two, and half of it where Windows gives under two.
-            long long leftMs = 5000;
-            try {
-                leftMs = std::chrono::duration_cast<std::chrono::milliseconds>(e.SuspendingOperation().Deadline() - winrt::clock::now()).count();
-            } catch (const hresult_error&) {
-            }
-            long long databasesMs = leftMs - 3000;
-            if (databasesMs > 2000) databasesMs = 2000;
-            if (databasesMs < 1000) databasesMs = leftMs >= 2000 ? 1000 : leftMs / 2;
-            if (databasesMs < 0) databasesMs = 0;
-            shellLog::write(format("app: Windows gives %lld ms to suspend in, %d of them for the databases' locks", leftMs, int(databasesMs)));
-            if (!megler_settle_databases(int(databasesMs))) shellLog::write("app: suspended with a database still locked");
-            // And what the app wrote into its files' shared mappings, to the files: Windows may end it while it is suspended.
-            if (platform::isXbox()) shellLog::write("app: settling shared files for suspension");
-            megler_settle_files();
-            if (platform::isXbox()) shellLog::write("app: trimming graphics for suspension");
-            session::trimGraphicsForSuspend();
-            shellLog::flush();
-            // (And the log's copy in the shared folder, for Save All Logs: Windows may end the app while it is suspended.)
-            logMirror::now();
-            // (And the log where a diagnosis over USB asked for it: shell/PicturesDiag.h.)
-            picturesDiag::exportNow();
-        });
+        Suspending([this](auto&&, SuspendingEventArgs const& e) { suspending(e.SuspendingOperation()); });
         Resuming([this](auto&&, auto&&) {
             shellLog::write("app: resuming");
             goesOn();
@@ -220,10 +193,15 @@ struct App : ApplicationT<App, Markup::IXamlMetadataProvider> {
             EnteredBackground([](auto&&, auto&&) {
                 shellLog::write("app: in the background; memory: " + platform::memorySummary());
                 soundSaid("as the app goes to the background");
+                GfxHost::shared().trimForMemory(true);
                 session::setBackground(true);
             });
-            LeavingBackground([](auto&&, auto&&) {
+            LeavingBackground([this](auto&&, auto&&) {
                 shellLog::write("app: leaving the background; memory: " + platform::memorySummary());
+                // (Settled as its task ended, and shown again before Windows stopped it: no Resuming comes.)
+                if (suspended_) goesOn();
+                if (winrt::Windows::System::MemoryManager::AppMemoryUsageLevel() < winrt::Windows::System::AppMemoryUsageLevel::High)
+                    GfxHost::shared().restoreForForeground();
                 session::setBackground(false);
             });
             winrt::Windows::System::MemoryManager::AppMemoryUsageLimitChanging(
@@ -241,10 +219,102 @@ struct App : ApplicationT<App, Markup::IXamlMetadataProvider> {
                                    : level == AppMemoryUsageLevel::High   ? "high"
                                                                           : "over its limit";
                 shellLog::writeNow(std::string("memory: Windows counts the app's use as ") + said + " now: " + platform::memorySummary());
+                if (level >= AppMemoryUsageLevel::High) GfxHost::shared().trimForMemory(false);
             });
         } catch (const hresult_error& e) {
             shellLog::write("app: the background's events are not there: " + narrow(e.message()));
         }
+    }
+
+    /// Windows suspends the app: at once, or, where Megler is to be kept running and Windows gives it more time yet
+    /// (shell/ExtendedExecution.h, holdOffSuspension), once that is over. The UI thread.
+    winrt::fire_and_forget suspending(SuspendingOperation operation) {
+        shellLog::write("app: suspending");
+        using extendedExecution::Kind;
+        if (extendedExecution::held() == Kind::none || extendedExecution::visible() ||
+            files::exists(platform::localStateDirectory() + L"\\flags\\no-suspend-extension")) {
+            suspendNow(leftOf(operation));
+            co_return;
+        }
+        const auto deferral = operation.GetDeferral();
+        winrt::apartment_context ui;
+        // A task of the app's own keeps it running (shell/HoldTask.h): Windows is let go on at once, and can close the app.
+        co_await winrt::resume_background();
+        const bool runsOn = holdTask::runsOn();
+        co_await ui;
+        if (runsOn) {
+            shellLog::writeNow("app: suspended, and kept running by its task");
+            deferral.Complete();
+            co_return;
+        }
+        // (Not begun in time: an app is suspended then, as a suspension held off holds its closing off too. Megler's own work,
+        // an install or a compile, is worth that.)
+        if (holdTask::known() && !extendedExecution::wants(extendedExecution::Holder::work) && !extendedExecution::wants(extendedExecution::Holder::checks)) {
+            if (extendedExecution::visible()) shellLog::write("app: shown again before it was suspended");
+            else suspendNow(leftOf(operation));
+            deferral.Complete();
+            co_return;
+        }
+        const auto goesOn = std::make_shared<winrt::handle>(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+        extendedExecution::holdOffSuspension([goesOn] { SetEvent(goesOn->get()); });
+        co_await winrt::resume_on_signal(goesOn->get());
+        co_await ui;
+        // (Shown again meanwhile, it is not suspended at all.)
+        if (extendedExecution::visible()) shellLog::write("app: shown again before it was suspended");
+        else suspendNow(std::max(leftOf(operation), 4000LL)); // (Held off, the time it named is over: a session taken back leaves an app some seconds too.)
+        deferral.Complete();
+    }
+
+    /// How long Windows gives the app to be suspended in, ms.
+    static long long leftOf(SuspendingOperation const& operation) {
+        try {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(operation.Deadline() - winrt::clock::now()).count();
+        } catch (const hresult_error&) {
+            return 5000;
+        }
+    }
+
+    /// The app's files put in order where Windows stops the process with no Suspending (shell/HoldTask.h), and `done` after it. Any thread.
+    winrt::fire_and_forget settleHidden(std::function<void()> done) {
+        try {
+            co_await winrt::resume_foreground(dispatcher_);
+            if (!suspended_ && !extendedExecution::visible()) suspendNow(4000);
+        } catch (const hresult_error& e) {
+            shellLog::write("app: not settled before it stops: " + narrow(e.message()));
+        }
+        done();
+    }
+
+    void suspendNow(long long leftMs) {
+        suspended_ = true;
+        // (From now until it resumes Megler's waits do not count the time: shell/ExtendedExecution.h, Stopwatch.)
+        extendedExecution::setSuspended(true);
+        soundSaid("as the app is suspended");
+        session::setSuspended(true);
+        if (shell_) shell_->suspending();
+        // Windows freezes the app as it is: a database lock it held would keep the other apps' Play services waiting
+        // until it came back (YouTube, suspended 16 s after its start with one, had every other app told "database is
+        // locked" for three hours: a user's Lumia 950, 696). From here until the app resumes none of its threads begins
+        // to read or write a database, and those in the middle of it are waited for. Windows says when this handler is
+        // to be done (some five seconds from now on a phone), and may end an app that is not: the databases get what is
+        // left of that once three seconds are kept for the rest of the handler (the files' second and the logs), no
+        // less than the second they had before and no more than two, and half of it where Windows gives under two.
+        long long databasesMs = leftMs - 3000;
+        if (databasesMs > 2000) databasesMs = 2000;
+        if (databasesMs < 1000) databasesMs = leftMs >= 2000 ? 1000 : leftMs / 2;
+        if (databasesMs < 0) databasesMs = 0;
+        shellLog::write(format("app: Windows gives %lld ms to suspend in, %d of them for the databases' locks", leftMs, int(databasesMs)));
+        if (!megler_settle_databases(int(databasesMs))) shellLog::write("app: suspended with a database still locked");
+        // And what the app wrote into its files' shared mappings, to the files: Windows may end it while it is suspended.
+        if (platform::isXbox()) shellLog::write("app: settling shared files for suspension");
+        megler_settle_files();
+        if (platform::isXbox()) shellLog::write("app: trimming graphics for suspension");
+        session::trimGraphicsForSuspend();
+        shellLog::flush();
+        // (And the log's copy in the shared folder, for Save All Logs: Windows may end the app while it is suspended.)
+        logMirror::now();
+        // (And the log where a diagnosis over USB asked for it: shell/PicturesDiag.h.)
+        picturesDiag::exportNow();
     }
 
     /// Windows lets the process it had suspended run again: what Suspending above held back goes on. Any thread.
@@ -256,8 +326,16 @@ struct App : ApplicationT<App, Markup::IXamlMetadataProvider> {
         session::setSuspended(false);
     }
 
+    /// What Windows says of how the app had ended, in megler.h's words (megler_run_config.ended_unseen).
+    static int howEnded(ApplicationExecutionState before) {
+        return before == ApplicationExecutionState::Terminated     ? MEGLER_ENDED_UNSEEN
+               : before == ApplicationExecutionState::ClosedByUser ? MEGLER_ENDED_BY_USER
+                                                                   : MEGLER_ENDED_OTHERWISE;
+    }
+
     void OnLaunched(LaunchActivatedEventArgs const& args) {
         shellLog::write("app: launched (previous state " + std::to_string(int(args.PreviousExecutionState())) + ")");
+        session::endedBefore(howEnded(args.PreviousExecutionState()));
         // The UI thread above normal: an app's threads at nice 0 run at normal (bionic/mg_bionic.c, mg_app_threads_give_way),
         // and the touches, keys and the window's events this thread takes go before them, as Android's input goes before an
         // app's threads.
@@ -287,12 +365,20 @@ struct App : ApplicationT<App, Markup::IXamlMetadataProvider> {
     /// A megler: link (Package.appxmanifest, the protocol), by which a package of Megler's asks another: an APK an app's own
     /// package hands over to install, an app a launcher starts.
     void OnActivated(IActivatedEventArgs const& args) {
-        shellLog::write(format("app: activated (kind %d)", int(args.Kind())));
+        shellLog::write(format("app: activated (kind %d, previous state %d)", int(args.Kind()), int(args.PreviousExecutionState())));
+        session::endedBefore(howEnded(args.PreviousExecutionState()));
         if (busyInBackground()) return;
         appPackage::probeDeployment("activated");
         ensureContent();
         activate();
         if (args.Kind() == ActivationKind::Protocol && shell_) shell_->openLink(args.as<ProtocolActivatedEventArgs>().Uri());
+        // A toast of an app's, or a button on it that opens a page (player/NotificationHost.h): the app is told; one Megler plays and
+        // that does not run is started, as its own package just was.
+        if (args.Kind() == ActivationKind::ToastNotification) {
+            const std::string package = notificationHost::activated(args);
+            if (shell_ && !package.empty() && !appPackage::isSingleApp() && package != systemHost::runningPackage())
+                shell_->openLink(winrt::Windows::Foundation::Uri(appPackage::linkScheme() + L":run?package=" + widen(package)));
+        }
     }
 
     /// A background task of the package's, run in this process (Windows 10 1607's single-process model): an Android app's
@@ -308,7 +394,9 @@ struct App : ApplicationT<App, Markup::IXamlMetadataProvider> {
             goesOn();
             networkState::tell();
         }
+        if (holdTask::activated(args.TaskInstance())) return;
         if (playService::backgroundActivated(args.TaskInstance())) return;
+        if (notificationHost::backgroundActivated(args.TaskInstance())) return;
         if (!NfcHost::backgroundActivated(args.TaskInstance())) shellLog::write("app: a background task of no kind known here");
     }
 
@@ -347,6 +435,23 @@ struct App : ApplicationT<App, Markup::IXamlMetadataProvider> {
         }
     }
 
+    /// Once, and again after the setting changes. Windows does not resize a window before it is shown.
+    static void sizeNewWindow() {
+        if (platform::isMobile() || platform::isXbox()) return;
+        const bool wide = settings::get(settings::windowShape, "") != "portrait";
+        const winrt::hstring shape = wide ? L"landscape" : L"portrait";
+        // Not settings.ini: an app's package reads Megler's there too.
+        auto kept = winrt::Windows::Storage::ApplicationData::Current().LocalSettings().Values();
+        const auto last = kept.TryLookup(L"windowSized");
+        // (No text: a Megler before the setting, which made windows portrait.)
+        if (last && winrt::unbox_value_or<winrt::hstring>(last, L"portrait") == shape) return;
+        const auto size = wide ? windowShape::landscape() : windowShape::portrait();
+        const bool sized = winrt::Windows::UI::ViewManagement::ApplicationView::GetForCurrentView().TryResizeView(size);
+        shellLog::write(format("app: the window is given its shape, %.0fx%.0f DIPs: %s", double(size.Width), double(size.Height),
+                               sized ? "done" : "Windows would not"));
+        if (sized) kept.Insert(L"windowSized", winrt::box_value(shape));
+    }
+
     /// The window shown: Windows takes the splash screen away at the first frame after this. Then what the start leaves
     /// for after it: the copies of the package's Google APKs, on a thread of their own (Library::afterStart).
     void activate() {
@@ -356,6 +461,7 @@ struct App : ApplicationT<App, Markup::IXamlMetadataProvider> {
             return;
         }
         startStep("showing the window", [] { Window::Current().Activate(); });
+        startStep("sizing a new window", [] { sizeNewWindow(); });
         startup::shown();
         try {
             Library::instance().afterStart();
@@ -395,16 +501,27 @@ struct App : ApplicationT<App, Markup::IXamlMetadataProvider> {
         }
     }
 
-    // The flag copy-system-dlls: the phone's ntdll.dll and KERNELBASE.dll
-    // copied into LocalState, to be read on the PC with a disassembler --
-    // what an address of theirs in a crash report is, which no public
-    // symbols say for the phone's build.
+    // The flag copy-system-dlls: system files of the phone's copied into
+    // LocalState, to be read on the PC with a disassembler -- what an
+    // address of theirs in a crash report is, which no public symbols say
+    // for the phone's build, or why Windows does what it does. Which ones
+    // the flag file's text says, by their names in System32; with none,
+    // ntdll.dll and KERNELBASE.dll.
     static void copySystemDlls() {
         const std::wstring local = platform::localStateDirectory();
-        if (!files::exists(local + L"\\flags\\copy-system-dlls")) return;
-        for (const wchar_t* name : {L"ntdll.dll", L"KERNELBASE.dll"}) {
-            const bool ok = files::copy(std::wstring(L"C:\\Windows\\System32\\") + name, local + L"\\" + name);
-            shellLog::write(std::string("flags: copy-system-dlls: ") + narrow(name) + (ok ? " copied" : " could not be copied"));
+        std::string named;
+        if (!files::read(local + L"\\flags\\copy-system-dlls", named)) return;
+        std::vector<std::string> names(1);
+        for (const char c : named) {
+            // (A name alone, no path.)
+            if (std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '_' || c == '-') names.back() += c;
+            else if (!names.back().empty()) names.emplace_back();
+        }
+        if (names.back().empty()) names.pop_back();
+        if (names.empty()) names = {"ntdll.dll", "KERNELBASE.dll"};
+        for (const std::string& name : names) {
+            const bool ok = files::copy(L"C:\\Windows\\System32\\" + widen(name), local + L"\\" + widen(name));
+            shellLog::write("flags: copy-system-dlls: " + name + (ok ? " copied" : " could not be copied"));
         }
     }
 
@@ -412,6 +529,20 @@ struct App : ApplicationT<App, Markup::IXamlMetadataProvider> {
     /// too (player/PlayService.h). Once.
     void ensureCore() {
         std::call_once(coreMade_, [this] { makeCore(); });
+    }
+
+    static void askAhead() {
+        try {
+            std::thread([] {
+                try {
+                    winrt::init_apartment(winrt::apartment_type::multi_threaded);
+                } catch (...) {
+                }
+                notificationHost::prepare();
+                permissionHost::prepare();
+            }).detach();
+        } catch (const std::system_error&) {
+        }
     }
 
     void makeCore() {
@@ -431,6 +562,12 @@ struct App : ApplicationT<App, Markup::IXamlMetadataProvider> {
         gCoreUp = true;
         // (Apps' names are read in the phone's language.)
         startStep("telling the core the phone's language", [] { phoneState::tellLocale(); });
+        // An app's own package starts its app in a moment, which wants to know what the phone is.
+        if (appPackage::isSingleApp()) {
+            phoneState::prepare();
+            // And its app asks in a moment what Windows is slow to say (player/AskedAhead.h).
+            askAhead();
+        }
         startStep("reading the library", [] { Library::instance().load(); });
     }
 
@@ -447,14 +584,17 @@ struct App : ApplicationT<App, Markup::IXamlMetadataProvider> {
             // (the player takes the whole display back: ui/AppShell.cpp).
             view.SetDesiredBoundsMode(ApplicationViewBoundsMode::UseVisible);
             if (!platform::isMobile() && (!platform::isXbox() || platform::asXbox())) {
-                // On a desktop (the x64 build) open phone-shaped. (An Xbox shows an app on the whole television, at 960 by 540
-                // of its pixels, whatever it asks; a PC's Megler under the flag as-xbox opens its window so.)
+                // (An Xbox shows an app on the whole television, at 960 by 540 of its pixels, whatever it asks; a PC's Megler
+                // under the flag as-xbox opens its window so.)
                 using winrt::Windows::UI::ViewManagement::ApplicationViewWindowingMode;
-                const winrt::Windows::Foundation::Size size = platform::asXbox() ? winrt::Windows::Foundation::Size(960, 540)
-                                                                                 : winrt::Windows::Foundation::Size(400, 760);
-                view.PreferredLaunchViewSize(size);
-                view.PreferredLaunchWindowingMode(ApplicationViewWindowingMode::PreferredLaunchViewSize);
-                view.TryResizeView(size);
+                if (platform::asXbox()) {
+                    const winrt::Windows::Foundation::Size size(960, 540);
+                    view.PreferredLaunchViewSize(size);
+                    view.PreferredLaunchWindowingMode(ApplicationViewWindowingMode::PreferredLaunchViewSize);
+                    view.TryResizeView(size);
+                } else {
+                    view.PreferredLaunchWindowingMode(ApplicationViewWindowingMode::Auto);
+                }
             }
         });
 
@@ -469,22 +609,43 @@ struct App : ApplicationT<App, Markup::IXamlMetadataProvider> {
             showStartFailure();
         }
         Window window = Window::Current();
+        dispatcher_ = window.Dispatcher();
+        holdTask::prepare([this](std::function<void()> done) { settleHidden(std::move(done)); });
 
         // What a running app hears of the window (player/Session.h).
         window.VisibilityChanged([](auto&&, winrt::Windows::UI::Core::VisibilityChangedEventArgs const& e) {
+            static bool wasHidden = false;
             shellLog::write(e.Visible() ? "app: visible" : "app: no longer visible");
+            // While hidden, the user may change Windows' notification or location settings: drop the answer asked ahead and
+            // ask again in the background once the app is in front again (before Permissions.forget() triggers a main-thread call).
+            if (!e.Visible()) {
+                wasHidden = true;
+                notificationHost::forgetAhead();
+                permissionHost::forgetAhead();
+            } else if (wasHidden) {
+                wasHidden = false;
+                askAhead();
+            }
             // (Shown again: an extended execution session Windows took back is asked for again, for whoever still wants one.)
             extendedExecution::setVisible(e.Visible());
             session::setVisible(e.Visible());
         });
         window.Activated([](auto&&, winrt::Windows::UI::Core::WindowActivatedEventArgs const& e) {
+            const bool focused = e.WindowActivationState() != winrt::Windows::UI::Core::CoreWindowActivationState::Deactivated;
             shellLog::write(format("app: window activation state %d", int(e.WindowActivationState())));
-            session::setFocused(e.WindowActivationState() != winrt::Windows::UI::Core::CoreWindowActivationState::Deactivated);
+            // (Another window is in front of it, still in sight: Windows' own question, a phone's action center with its switch of the location,
+            // Windows' Settings beside it on a PC. What was asked ahead may be otherwise after it.)
+            if (!focused) {
+                notificationHost::forgetAhead();
+                permissionHost::forgetAhead();
+            }
+            session::setFocused(focused);
         });
         window.SizeChanged([](auto&&, winrt::Windows::UI::Core::WindowSizeChangedEventArgs const& e) {
             shellLog::write(format("app: window size %.0fx%.0f", double(e.Size().Width), double(e.Size().Height)));
         });
         startAutoRun();
+        if (shell_) startStep("opening the app", [this] { shell_->openAtOnce(); });
     }
 
     /// A build made with tools/build-appx.sh --auto runs its checks now,
@@ -524,6 +685,12 @@ struct App : ApplicationT<App, Markup::IXamlMetadataProvider> {
 
 int __stdcall wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     megler::app::shellLog::bootMark("wWinMain reached");
+    // What the shell makes and finds no room for is tried again in the addresses the core keeps in reserve, as what the app and
+    // the core make is; with none left it throws, as ever. Thrown on a thread of the app's, through the core's C, it is the
+    // process's end.
+    std::set_new_handler([] {
+        if (!megler_spare_addresses()) throw std::bad_alloc();
+    });
     // The entry thread must be MTA; Application::Start makes the ASTA UI
     // thread itself (an STA entry thread makes CoreApplication throw
     // RPC_E_WRONG_THREAD).

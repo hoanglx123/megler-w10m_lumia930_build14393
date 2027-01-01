@@ -37,6 +37,8 @@
 
 #include <cmath>
 
+#include <winrt/Windows.Devices.Sensors.h>
+
 namespace megler::app::ui {
 
 using i18n::t;
@@ -47,6 +49,20 @@ namespace {
 /// Who asked to install or uninstall, as a dialog names it: the request through Megler's link has no app's name, and the
 /// log's words for it ("An app of the phone's own") are said in the language.
 std::string shownFrom(const std::string& from) { return from == "An app of the phone's own" ? t("shell.phoneApp") : from; }
+
+/// Whether the phone lies on its back or its face, where nothing says which way up it is held.
+bool lyingFlat() {
+    namespace sensors = winrt::Windows::Devices::Sensors;
+    try {
+        const auto sensor = sensors::SimpleOrientationSensor::GetDefault();
+        if (!sensor) return false;
+        const auto way = sensor.GetCurrentOrientation();
+        return way == sensors::SimpleOrientation::Faceup || way == sensors::SimpleOrientation::Facedown;
+    } catch (const winrt::hresult_error&) {
+        return false;
+    }
+}
+
 } // namespace
 using namespace winrt::Windows::UI::Xaml;
 using namespace winrt::Windows::UI::Xaml::Controls;
@@ -107,6 +123,7 @@ static void watchUiThread(winrt::Windows::UI::Core::CoreDispatcher dispatcher) {
 
 AppShell::~AppShell() {
     if (timer_) timer_.Stop();
+    if (quickTimer_) quickTimer_.Stop();
 }
 
 AppShell::Stack& AppShell::currentStack() { return *stacks_[size_t(selectedTab_)]; }
@@ -158,7 +175,10 @@ UIElement AppShell::root() {
     }
     buildChrome();
     buildTabBar();
-    showTop();
+    // (Not where the app's page is the first there is, openAtOnce: the start's picture has the phone's bars gone, and asked for again before the window
+    // was shown they did not come -- Via on an HP Elite x3, 0.1.0.1019, told that nothing is covered.)
+    leftToOpen_ = opensAtOnce();
+    if (!leftToOpen_) showTop();
     // The screen saver, over all of it, and the input that keeps it away.
     saver_ = std::make_unique<ScreenSaver>(root_, [this] {
         refreshChrome();
@@ -217,6 +237,7 @@ UIElement AppShell::root() {
     timer_.Interval(std::chrono::milliseconds(250));
     timer_.Tick([this](auto&&, auto&&) { poll(); });
     timer_.Start();
+    if (appPackage::isSingleApp()) lookQuickly();
     return root_;
 }
 
@@ -234,6 +255,7 @@ void AppShell::applyVisibleBounds() {
     covered.Bottom = sane((window.Y + window.Height) - (visible.Y + visible.Height));
     // A full-screen page (the player) has the whole display, under the bars where they are, and is told what they cover.
     if (root_) root_.Padding(fullScreen_ ? Thickness{} : covered);
+    barsCoverSomething_ = covered.Left > 0 || covered.Top > 0 || covered.Right > 0 || covered.Bottom > 0;
     if (fullScreen_ && !stacks_.empty() && !currentStack().pages.empty())
         currentStack().pages.back()->barsCover(covered.Left, covered.Top, covered.Right, covered.Bottom);
 }
@@ -247,7 +269,12 @@ void AppShell::applyFullScreen(bool fullScreen, unsigned orientations, bool hide
     if (fullScreen == fullScreen_ && orientations == orientations_ && hideStatus == hideStatus_ && hideNavigation == hideNavigation_ &&
         lightStatus == lightStatus_)
         return;
-    const bool turn = fullScreen != fullScreen_ || orientations != orientations_;
+    // Out of sight nothing of the phone's is asked for: it is kept as it was, and what differs is asked for once the window is
+    // seen again (VisibilityChanged). An app goes on behind another -- Facebook, left a few seconds after it was opened, asked
+    // for another orientation while its start went on --, and Windows' AutoRotationPreferences then wrote through null in
+    // CoreUIComponents.dll and ended the process (HP Elite x3, 994).
+    if (!windowVisible_) return;
+    const bool turn = fullScreen != fullScreen_ || orientations != orientations_, asked = orientations_ != 0;
     fullScreen_ = fullScreen;
     orientations_ = orientations;
     hideStatus_ = hideStatus;
@@ -259,8 +286,23 @@ void AppShell::applyFullScreen(bool fullScreen, unsigned orientations, bool hide
             // The library is a portrait screen; a full-screen page says which ways up it may be shown -- the player as its
             // app asks (a game lying down, an app as its activity in front wants it, or as the phone is held), 0 being
             // any. Off a phone there is nothing to turn back to: no preference.
-            DisplayInformation::AutoRotationPreferences(fullScreen ? DisplayOrientations(orientations)
-                                                                   : (platform::isMobile() ? DisplayOrientations::Portrait : DisplayOrientations::None));
+            auto wanted = fullScreen ? DisplayOrientations(orientations)
+                                     : (platform::isMobile() ? DisplayOrientations::Portrait : DisplayOrientations::None);
+            // An app that had asked for one way up (a film, lying down) lets go of it: Android turns the display to how its sensor
+            // said the phone was held last. Windows leaves it until its sensor says something, which it does not of a phone that
+            // lies on a table: Via's page stayed lying down after its film (HP Elite x3, 0.1.0.1016). The way up the display had
+            // before is asked for there first, and none again once it is so (turnedBack).
+            turningBack_ = DisplayOrientations::None;
+            if (fullScreen && platform::isMobile()) {
+                const auto now = DisplayInformation::GetForCurrentView().CurrentOrientation();
+                if (orientations && !asked) {
+                    heldBefore_ = now;
+                } else if (!orientations && asked && heldBefore_ != DisplayOrientations::None && heldBefore_ != now && lyingFlat()) {
+                    wanted = turningBack_ = heldBefore_;
+                    turningSince_ = std::chrono::steady_clock::now();
+                }
+            }
+            DisplayInformation::AutoRotationPreferences(wanted);
         } catch (const hresult_error& e) {
             shellLog::write("ui: AutoRotationPreferences failed: " + narrow(e.message()));
         }
@@ -317,6 +359,21 @@ void AppShell::applyFullScreen(bool fullScreen, unsigned orientations, bool hide
                                        : hideStatus   ? ", the status bar hidden, the navigation bar shown"
                                                       : ", the phone's bars shown"));
     applyVisibleBounds();
+}
+
+bool AppShell::barsAreThere(bool again) {
+    applyVisibleBounds();
+    if (!platform::isMobile() || !fullScreen_ || hideStatus_ || barsCoverSomething_) return true;
+    if (again) {
+        shellLog::write("ui: the phone's bars cover nothing of the window: asked for again");
+        try {
+            ApplicationView::GetForCurrentView().ExitFullScreenMode();
+            if (ApiInformation::IsTypePresent(L"Windows.UI.ViewManagement.StatusBar")) StatusBar::GetForCurrentView().ShowAsync();
+        } catch (const hresult_error& e) {
+            shellLog::write("ui: they could not be asked for: " + narrow(e.message()));
+        }
+    }
+    return false;
 }
 
 void AppShell::buildChrome() {
@@ -429,6 +486,7 @@ void AppShell::showTop() {
     page->appeared();
     page->refresh();
     refreshChrome();
+    if (page->starting()) lookQuickly();
 }
 
 void AppShell::refreshChrome() {
@@ -446,16 +504,19 @@ void AppShell::refreshChrome() {
     setVisible(navigationBar_, !full);
     setVisible(tabBar_, !full);
     const bool canGoBack = stack.pages.size() > 1;
-    titleText_.Text(hs(page->title()));
+    // (Only a title that is another: XAML lays a text out again that is given again, and this comes four times a second.)
+    if (const hstring title = hs(page->title()); titleText_.Text() != title) titleText_.Text(title);
     setVisible(backButton_, canGoBack);
     titleText_.Margin(ThicknessHelper::FromLengths(canGoBack ? 4 : 16, 0, 8, 0));
     auto item = page->toolbarItem();
     if (toolbarHost_.Content() != item) toolbarHost_.Content(item);
+    if (backShown_ == int(canGoBack)) return;
     try {
         using winrt::Windows::UI::Core::AppViewBackButtonVisibility;
         using winrt::Windows::UI::Core::SystemNavigationManager;
         SystemNavigationManager::GetForCurrentView().AppViewBackButtonVisibility(
             canGoBack ? AppViewBackButtonVisibility::Visible : AppViewBackButtonVisibility::Collapsed);
+        backShown_ = canGoBack;
     } catch (...) {
     }
 }
@@ -529,7 +590,118 @@ void AppShell::selectTab(int tab) {
     showTop();
 }
 
+// An app's own package opens its app as soon as the library has it read: straight into the player when it can
+// run here, else its page, which says why not. Before the player, Megler's folders the app has not got are offered
+// (ui/SharedFolders.h), once the phone's folders are known, to an app that asks for the storage.
+// Where what Megler put in the shared folder for it is not there (no shared folder, its APK or Android's files
+// missing), the app is not opened, and its
+// screen says why and what to do (ui/StartScreen.cpp): it showed the splash screen's picture for ever.
+bool AppShell::openSingleApp() {
+    if (!appPackage::isSingleApp() || singleAppOpened_) return false;
+    if (!appPackage::singleAppProblem().empty()) {
+        singleAppOpened_ = true;
+        return false;
+    }
+    const auto entry = Library::instance().find(appPackage::singleAppId());
+    if (entry && entry->analysed && (!arm64Runtime::canPlay(*entry) || StorageHost::shared().searched())) {
+        singleAppOpened_ = true;
+        shellLog::write("app package: opening " + entry->report.package);
+        const std::string id = entry->id;
+        if (arm64Runtime::canPlay(*entry) && playStoreCanStart(entry->report.package)) {
+            // The app's private files Megler handed over when it made this package, taken first (shell/AppPackage.h).
+            std::weak_ptr<AppShell> weak = weak_from_this();
+            const bool offerFolders = sharedFolders::wantedBy(entry->report);
+            runInBackground([] { appPackage::takeHandover(); },
+                            [weak, id, offerFolders] {
+                                auto play = [weak, id](int, int) {
+                                    if (auto self = weak.lock()) self->push(makePlayerScreen(*self, id));
+                                };
+                                if (offerFolders) sharedFolders::offer(false, play);
+                                else play(0, 0);
+                            });
+        } else {
+            push(makeAppDetailScreen(*this, id));
+        }
+    }
+    return !singleAppOpened_;
+}
+
+/*
+ * An app's own package on a phone opens its app before its window is shown, not after: the player's page is the first there is, and
+ * the app is begun under it (PlayerScreen::beginEarly), Android's runtime and the framework starting while Windows lays the page out
+ * and says what the phone is -- 0.6 s of every start on an HP Elite x3, one after the other. As ever (openSingleApp) where something
+ * comes before the app: files Megler handed over, folders of Megler's to be offered, Play Store without its services. The flag
+ * no-early-start: as ever always.
+ */
+bool AppShell::opensAtOnce() {
+    if (!appPackage::isSingleApp() || singleAppOpened_ || !platform::isMobile() || !appPackage::singleAppProblem().empty()) return false;
+    if (files::exists(platform::localStateDirectory() + L"\\flags\\no-early-start")) return false;
+    const auto entry = Library::instance().find(appPackage::singleAppId());
+    if (!entry || !entry->analysed || entry->report.engine != "java" || !arm64Runtime::canPlay(*entry) || arm64Runtime::canRun(*entry)) return false;
+    if (entry->report.package == "com.android.vending" && !appPackage::hasGoogleServices()) return false;
+    return !appPackage::handoverWaits() && !(sharedFolders::any() && sharedFolders::wantedBy(entry->report));
+}
+
+void AppShell::openAtOnce() {
+    const bool opens = opensAtOnce();
+    // (Meant to be opened as the screens were made, and not now: the start's page then, as ever.)
+    if (!opens && leftToOpen_) showTop();
+    leftToOpen_ = false;
+    if (!opens) return;
+    const auto entry = Library::instance().find(appPackage::singleAppId());
+    singleAppOpened_ = true;
+    shellLog::write("app package: opening " + entry->report.package + " before the window is shown");
+    push(makePlayerScreen(*this, entry->id));
+    if (!currentStack().pages.back()->beginEarly()) shellLog::write("app package: the app is begun once the window has its shape, which is not known from before");
+    lookQuickly();
+}
+
+/*
+ * The start of an app does not wait for the poll: four times a second, it had each step of a start wait for its next turn, up to a
+ * quarter of a second each -- the app opened once the phone's folders are known, its window's size seen twice in a row -- 0.4 to 0.6 s
+ * of every start on an HP Elite x3.
+ */
+void AppShell::lookQuickly() {
+    if (!quickTimer_) {
+        quickTimer_ = DispatcherTimer();
+        quickTimer_.Interval(std::chrono::milliseconds(25));
+        quickTimer_.Tick([this](auto&&, auto&&) { quickLook(); });
+    }
+    quickUntil_ = GetTickCount64() + 20000;
+    if (!quickTimer_.IsEnabled()) quickTimer_.Start();
+}
+
+void AppShell::quickLook() {
+    bool more = false;
+    try {
+        more = openSingleApp();
+        if (!stacks_.empty() && currentStack().pages.back()->starting()) more = true;
+    } catch (const hresult_error& e) {
+        shellLog::write("ui: an app's start could not be looked after (the poll goes on with it): " + narrow(e.message()));
+    } catch (const std::exception& e) {
+        shellLog::write(std::string("ui: an app's start could not be looked after (the poll goes on with it): ") + e.what());
+    }
+    // (Something that keeps a start waiting for twenty seconds is the poll's to look after.)
+    if ((!more || GetTickCount64() > quickUntil_) && quickTimer_) quickTimer_.Stop();
+}
+
+void AppShell::turnedBack() {
+    using namespace winrt::Windows::Graphics::Display;
+    if (turningBack_ == DisplayOrientations::None || !windowVisible_) return;
+    try {
+        if (DisplayInformation::GetForCurrentView().CurrentOrientation() != turningBack_ &&
+            std::chrono::steady_clock::now() - turningSince_ < std::chrono::seconds(2))
+            return;
+        turningBack_ = DisplayOrientations::None;
+        if (fullScreen_ && !orientations_) DisplayInformation::AutoRotationPreferences(DisplayOrientations::None);
+    } catch (const hresult_error& e) {
+        turningBack_ = DisplayOrientations::None;
+        shellLog::write("ui: the display turned back: AutoRotationPreferences failed: " + narrow(e.message()));
+    }
+}
+
 void AppShell::poll() {
+    const auto began = std::chrono::steady_clock::now();
     try {
         // Under the screen saver one of Megler's own pages is not looked at: it is not refreshed (it is again, and its chrome,
         // the moment the saver goes: AppShell::refreshChrome through the saver's word). The player's refresh goes on: it
@@ -537,6 +709,7 @@ void AppShell::poll() {
         const bool covered = saver_ && saver_->shown() && !stacks_.empty() && !currentStack().pages.back()->fullScreen();
         if (!stacks_.empty() && !covered) currentStack().pages.back()->refresh();
         if (!covered) refreshChrome();
+        turnedBack();
         updateDisplayRequest();
         updateScreenSaver();
         platform::sampleMemory();
@@ -555,36 +728,7 @@ void AppShell::poll() {
         if (windowVisible_) separateApps::takeUpCutOff(*this);
         // A newer Megler on GitHub, for this Windows and processor: offered, downloaded and installed (ui/Ota.h).
         ota::tick(*this);
-        // An app's own package opens its app as soon as the library has it read: straight into the player when it can
-        // run here, else its page, which says why not. Before the player, Megler's folders the app has not got are offered
-        // (ui/SharedFolders.h), once the phone's folders are known, to an app that asks for the storage.
-        // Where what Megler put in the shared folder for it is not there (no shared folder, its APK or Android's files
-        // missing), the app is not opened, and its
-        // screen says why and what to do (ui/StartScreen.cpp): it showed the splash screen's picture for ever.
-        if (appPackage::isSingleApp() && !singleAppOpened_ && !appPackage::singleAppProblem().empty()) singleAppOpened_ = true;
-        if (appPackage::isSingleApp() && !singleAppOpened_) {
-            const auto entry = Library::instance().find(appPackage::singleAppId());
-            if (entry && entry->analysed && (!arm64Runtime::canPlay(*entry) || StorageHost::shared().searched())) {
-                singleAppOpened_ = true;
-                shellLog::write("app package: opening " + entry->report.package);
-                const std::string id = entry->id;
-                if (arm64Runtime::canPlay(*entry) && playStoreCanStart(entry->report.package)) {
-                    // The app's private files Megler handed over when it made this package, taken first (shell/AppPackage.h).
-                    std::weak_ptr<AppShell> weak = weak_from_this();
-                    const bool offerFolders = sharedFolders::wantedBy(entry->report);
-                    runInBackground([] { appPackage::takeHandover(); },
-                                    [weak, id, offerFolders] {
-                                        auto play = [weak, id](int, int) {
-                                            if (auto self = weak.lock()) self->push(makePlayerScreen(*self, id));
-                                        };
-                                        if (offerFolders) sharedFolders::offer(false, play);
-                                        else play(0, 0);
-                                    });
-                } else {
-                    push(makeAppDetailScreen(*this, id));
-                }
-            }
-        }
+        openSingleApp();
         // Megler given no shared folder says so once a run: none of its apps can be installed as an app of its own, and where
         // Megler should be then (shell/Placement.h). On a memory card with a shared folder it has nothing to say (since
         // 0.1.0.699: Windows keeps one shared folder for a publisher's packages wherever they are). The Library says it above
@@ -616,6 +760,7 @@ void AppShell::poll() {
     } catch (const std::exception& e) {
         shellLog::write(std::string("ui: refresh failed: ") + e.what());
     }
+    if (saver_) saver_->polled(uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count()));
 }
 
 void AppShell::updateDisplayRequest() {
@@ -686,6 +831,8 @@ void AppShell::watchInput() {
         if (saver_ && !e.Visible()) saver_->dismiss("Megler went out of sight");
         // (Seen again: its screens have been looked at only from now.)
         if (saver_ && e.Visible()) saver_->input();
+        // (And the orientation and the bars its app asked for meanwhile: applyFullScreen.)
+        if (e.Visible()) refreshChrome();
     });
     Window::Current().Activated([this](auto&&, winrt::Windows::UI::Core::WindowActivatedEventArgs const& e) {
         windowActive_ = e.WindowActivationState() != winrt::Windows::UI::Core::CoreWindowActivationState::Deactivated;
@@ -1179,6 +1326,9 @@ winrt::fire_and_forget installFrom(std::weak_ptr<AppShell> weakShell, std::share
     if (!error.empty()) {
         shellLog::write("import: failed: " + error);
         if (!folder.empty()) files::removeTree(shared + L"\\" + folder);
+        // A broker exception can skip the normal return from the worker.
+        // Both the progress state and the completion dialog belong to the UI.
+        co_await ui;
     }
     *progress = ImportProgress();
     done(std::move(id), std::move(error));
@@ -1448,6 +1598,8 @@ void AppShell::openLink(winrt::Windows::Foundation::Uri const& uri) {
             return;
         }
         if (!playStoreCanStart(found->report.package)) return;
+        // (The activity the asking app wants, a picture's receiver say, is the first one of the run, in place of its launcher's.)
+        if (const std::string activity = value(L"activity"); !activity.empty()) megler_start_activity(activity.c_str());
         if (selectedTab_ != 0) selectTab(0);
         push(makePlayerScreen(*this, found->id));
     } else if (what == L"library") {
@@ -1483,10 +1635,12 @@ void AppShell::openLink(winrt::Windows::Foundation::Uri const& uri) {
 
 void AppShell::suspending() {
     if (timer_) timer_.Stop();
+    if (quickTimer_) quickTimer_.Stop();
 }
 
 void AppShell::resuming() {
     if (timer_) timer_.Start();
+    if (quickTimer_) lookQuickly();
 }
 
 } // namespace megler::app::ui

@@ -3,6 +3,7 @@
 #include "player/AudioHost.h"
 
 #include "player/MediaControls.h"
+#include "player/PlayerPlace.h"
 #include "player/WindowsVolume.h"
 #include "shell/Files.h"
 #include "shell/Platform.h"
@@ -72,6 +73,9 @@ long long qpcFrequency() {
     }();
     return f;
 }
+
+/// A clock that goes on evenly, in 100 ns (PlayerPlace); never 0.
+int64_t evenNow() { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() / 100 + 1; }
 
 /// XAudio2Create, with XAudio2_9.dll delay-loaded: a device without it gets
 /// an HRESULT here instead of an app that fails to start. (The delay-load
@@ -236,6 +240,8 @@ struct AudioHost::Engine final : public IXAudio2VoiceCallback, public IXAudio2En
     std::vector<int16_t> ring[ringSize];
     int ringFrames[ringSize] = {};
     int next = 0;
+    int deviceRate = 0;          // the mastering voice's, which XAudio2 counts its own delay in
+    uint64_t submitted = 0;      // frames of all blocks given to the voice (the mixer's thread)
 
     /// Null, and why, when XAudio2 would not start. The calling thread is in
     /// the multithreaded apartment (without it CreateMasteringVoice is
@@ -272,6 +278,7 @@ struct AudioHost::Engine final : public IXAudio2VoiceCallback, public IXAudio2En
         if (FAILED(hr)) return fail("the voice didn't start", hr);
         XAUDIO2_VOICE_DETAILS details = {};
         engine->master->GetVoiceDetails(&details);
+        engine->deviceRate = int(details.InputSampleRate);
         DWORD mask = 0;
         engine->master->GetChannelMask(&mask);
         float volume = 0;
@@ -354,7 +361,12 @@ struct AudioHost::MediaOut {
     std::vector<int16_t> queue;    // interleaved stereo, from `head` on
     size_t head = 0;
     uint64_t silences = 0; // the samples of silence given for want of the mixer's blocks
-    std::chrono::steady_clock::time_point lastBlock{}; // when the mixer's last block was queued (none yet: the epoch)
+    int64_t lastBlock = 0; // when the mixer's last block was queued (evenNow; 0: none yet)
+    /// Where the player plays, as the owner thread was last told (askPlace). Everything else goes by this: only that thread asks the player.
+    PlayerPlace place;
+    // Since the last line in the log: how long the player took to say it, at the longest, and how long after the block before a block of the mixer's
+    // came at the longest, where nothing was queued any more (in 100 ns).
+    int64_t slowestAnswer = 0, latestBlock = 0;
     int64_t nextTime = 0; // the next sample's time in the stream, in 100 ns
     bool closing = false;
     bool stalled = false; // nothing taken for a second: write() does not wait for it
@@ -438,6 +450,7 @@ megler_audio_host AudioHost::callbacks() {
     host.write = &AudioHost::writeThunk;
     host.route = &AudioHost::routeThunk;
     host.volume = &AudioHost::volumeThunk;
+    host.delay = &AudioHost::delayThunk;
     return host;
 }
 
@@ -460,6 +473,8 @@ bool AudioHost::openThunk(void* user, int rate) { return static_cast<AudioHost*>
 void AudioHost::writeThunk(void* user, const int16_t* samples, int frames) {
     static_cast<AudioHost*>(user)->write(samples, frames);
 }
+
+int AudioHost::delayThunk(void* user) { return static_cast<AudioHost*>(user)->delay(); }
 
 void AudioHost::setStatus(const std::string& text) {
     std::lock_guard<std::mutex> lock(statusMutex_);
@@ -531,10 +546,10 @@ std::shared_ptr<AudioHost::MediaOut> AudioHost::makeMedia(int rate, std::string&
             if (self->closing) return; // (no sample: the stream's end)
             // The mixer's next block, if it comes in time; else silence (MediaOut).
             if (!self->queuedFrames()) {
-                const auto now = std::chrono::steady_clock::now();
-                const auto until = std::max(now + std::chrono::milliseconds(silenceAfterMilliseconds),
-                                            self->lastBlock + std::chrono::milliseconds(mixerQuietMilliseconds));
-                self->arrived.wait_until(lock, until, [&] { return self->closing || self->queuedFrames() > 0; });
+                const int64_t now = evenNow();
+                const int64_t until = self->place.waitUntil(now, self->nextTime, self->lastBlock, silenceAfterMilliseconds * PlayerPlace::millisecond,
+                                                            mixerQuietMilliseconds * PlayerPlace::millisecond);
+                self->arrived.wait_for(lock, std::chrono::microseconds((until - now) / 10), [&] { return self->closing || self->queuedFrames() > 0; });
             }
             if (self->closing) return;
             if (self->queuedFrames()) {
@@ -561,8 +576,10 @@ std::shared_ptr<AudioHost::MediaOut> AudioHost::makeMedia(int rate, std::string&
             }
             host->wake_.notify_all();
         });
-        out->stateChanged = out->player.PlaybackSession().PlaybackStateChanged([weak](Playback::MediaPlaybackSession const& session, auto&&) {
+        out->stateChanged = out->player.PlaybackSession().PlaybackStateChanged([weak, host](Playback::MediaPlaybackSession const& session, auto&&) {
             auto self = weak.lock();
+            // (Where it plays is asked anew: it has begun, or stands.)
+            if (self) host->wake_.notify_all();
             // (The first forty: a player that pauses and plays all the time is said by then.)
             if (!self || self->stateLines++ >= 40) return;
             shellLog::write(std::string("audio: Windows.Media's player is ") + playbackStateName(session.PlaybackState()));
@@ -787,13 +804,24 @@ void AudioHost::ownerLoop() {
                 watched = mediaOut_;
             }
             if (watched) {
+                // Asked here and nowhere else (PlayerPlace.h).
                 double position = -1;
                 bool playing = false;
+                const int64_t asked = evenNow();
                 try {
                     const auto session = watched->player.PlaybackSession();
-                    position = double(session.Position().count()) / 1e7;
-                    playing = session.PlaybackState() == winrt::Windows::Media::Playback::MediaPlaybackState::Playing;
+                    const bool plays = session.PlaybackState() == winrt::Windows::Media::Playback::MediaPlaybackState::Playing;
+                    const int64_t at = session.Position().count();
+                    position = double(at) / 1e7;
+                    playing = plays;
+                    const int64_t told = evenNow();
+                    std::lock_guard<std::mutex> lock(watched->m);
+                    if (plays) watched->place.said(at, told);
+                    else watched->place.unknown();
+                    watched->slowestAnswer = std::max(watched->slowestAnswer, told - asked);
                 } catch (winrt::hresult_error const&) {
+                    std::lock_guard<std::mutex> lock(watched->m);
+                    watched->place.unknown();
                 }
                 const auto now = std::chrono::steady_clock::now();
                 const uint64_t taken = watched->framesTaken.load();
@@ -1030,8 +1058,13 @@ std::string AudioHost::describe() {
     if (media) {
         try {
             const auto s = media->player.PlaybackSession();
-            return format("Windows.Media's player is %s at %.2f s, having taken %.2f s; %s", playbackStateName(s.PlaybackState()),
-                          double(s.Position().count()) / 1e7, double(media->framesTaken.load()) / double(media->rate), session.c_str());
+            uint64_t silences = 0;
+            {
+                std::lock_guard<std::mutex> lock(media->m);
+                silences = media->silences;
+            }
+            return format("Windows.Media's player is %s at %.2f s, having taken %.2f s and %llu samples of silence; %s", playbackStateName(s.PlaybackState()),
+                          double(s.Position().count()) / 1e7, double(media->framesTaken.load()) / double(media->rate), (unsigned long long)silences, session.c_str());
         } catch (winrt::hresult_error const& e) {
             return format("Windows.Media's player (its session: 0x%08X); %s", unsigned(e.code().value), session.c_str());
         }
@@ -1072,13 +1105,18 @@ void AudioHost::logCounts() {
             const auto session = media->player.PlaybackSession();
             const double at = double(session.Position().count()) / 1e7;
             uint64_t silences = 0;
+            int64_t slowest = 0, latest = 0;
             {
                 std::lock_guard<std::mutex> lock(media->m);
                 silences = media->silences;
+                slowest = std::exchange(media->slowestAnswer, 0);
+                latest = std::exchange(media->latestBlock, 0);
             }
             output = format("Windows.Media's player has taken %.2f s of sound and is %s at %.2f s of it, %.0f ms behind; %llu of its samples "
-                            "silence for want of the mixer's blocks", taken, playbackStateName(session.PlaybackState()), at, (taken - at) * 1000.0,
-                            (unsigned long long)silences);
+                            "silence for want of the mixer's blocks, the latest of which came %lld ms after the one before; it took %lld ms at the longest "
+                            "to say where it plays",
+                            taken, playbackStateName(session.PlaybackState()), at, (taken - at) * 1000.0, (unsigned long long)silences,
+                            (long long)(latest / PlayerPlace::millisecond), (long long)(slowest / PlayerPlace::millisecond));
         } catch (winrt::hresult_error const& e) {
             output = format("Windows.Media's player has taken %.2f s of sound (its session: 0x%08X)", taken, unsigned(e.code().value));
         }
@@ -1184,7 +1222,36 @@ void AudioHost::write(const int16_t* samples, int frames) {
     }
     engine.ringFrames[engine.next] = frames;
     engine.next = (engine.next + 1) % ringSize;
+    engine.submitted += uint64_t(frames);
     ++blocksQueued_;
+}
+
+/// How long from now the end of the block written last is heard (megler_audio_host.delay): what waits here, what Windows'
+/// player or engine has and has not played, and the engine's own word on the device. On the mixer's thread, after write().
+int AudioHost::delay() {
+    std::shared_ptr<Engine> held;
+    std::shared_ptr<MediaOut> media;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        held = engine_;
+        media = mediaOut_;
+    }
+    if (paused_.load() || lost_.load()) return -1;
+    if (media) {
+        // (Not asked of the player here, on the mixer's thread: PlayerPlace.h.)
+        std::lock_guard<std::mutex> lock(media->m);
+        const int64_t left = media->stalled || media->closing ? -1 : media->place.left(evenNow(), media->nextTime);
+        const int64_t ahead = left < 0 ? -1 : left / 10 + int64_t(media->queuedFrames()) * 1000000 / media->rate;
+        return ahead >= 0 && ahead < 5000000 ? int(ahead) : -1;
+    }
+    if (!held || !held->submitted) return -1;
+    XAUDIO2_VOICE_STATE state = {};
+    XAUDIO2_PERFORMANCE_DATA data = {};
+    held->source->GetState(&state, 0);
+    held->xaudio->GetPerformanceData(&data);
+    const int64_t waits = int64_t(held->submitted) - int64_t(state.SamplesPlayed);
+    const int64_t us = (waits > 0 ? waits * 1000000 / held->rate : 0) + (held->deviceRate > 0 ? int64_t(data.CurrentLatencyInSamples) * 1000000 / held->deviceRate : 0);
+    return us < 5000000 ? int(us) : -1;
 }
 
 bool AudioHost::writeMedia(MediaOut& out, const int16_t* samples, int frames) {
@@ -1205,8 +1272,10 @@ bool AudioHost::writeMedia(MediaOut& out, const int16_t* samples, int frames) {
             }
         }
         if (out.closing || out.broken.load()) return false;
+        const int64_t now = evenNow();
+        if (out.lastBlock && !out.queuedFrames()) out.latestBlock = std::max(out.latestBlock, now - out.lastBlock);
         out.queue.insert(out.queue.end(), samples, samples + size_t(frames) * 2);
-        out.lastBlock = std::chrono::steady_clock::now();
+        out.lastBlock = now;
     }
     // A request waiting for this block has it now.
     out.arrived.notify_all();

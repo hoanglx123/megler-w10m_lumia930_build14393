@@ -295,7 +295,7 @@ static bool code_out_wanted(u32 bytes)
     int on = g_code_out;
     if (on < 0) {
         if (by_host < 0) {
-#if !defined(__QNXNTO__)
+#if !defined(__QNXNTO__) && !defined(__APPLE__)
             const u64 limit = mg_mem_limit();
 #endif
             by_host = mg_flag("dex-whole-views") ? 0 : mg_flag("dex-code-out") ? 1
@@ -306,6 +306,13 @@ static bool code_out_wanted(u32 bytes)
                          its class loading 17 s of the runtime's threads where it was 70 to 100 (2026-12-18). The addresses
                          are there: 1.7 GB for a process. */
                       : 0;
+#elif defined(__APPLE__)
+                      /* On a 32-bit iOS a process has 750 MB of addresses beside the system's libraries, whatever its limit, and
+                         the copies lie behind a file with the runtime's other tables (mg_mem_alloc_paged), which the system can
+                         write out: Reddit's DEX files and Google Play services' took 202 MB of them on an iPad 2, 13 to 20 MB
+                         were left, every budget of the collector's was the least, and the main thread waited for collections
+                         79 of 394 seconds. */
+                      : sizeof(void *) == 4 ? 2 : 0;
 #else
                       : sizeof(void *) == 4 && (!limit || limit >= ((u64)1536 << 20)) ? 2 : 0;
 #endif
@@ -1119,7 +1126,12 @@ static u8 *meta_chunk_new(void)
         g_meta_chunks = grown;
         g_meta_chunks_cap = cap;
     }
-    c = (u8 *)mg_mem_alloc_fit(META_CHUNK, false);
+    /*
+     * (Behind a file first, where the host can and has no swap, mg_mem_alloc_paged: the records of methods, fields and names
+     * are made once and most are never looked at again. The flag tables-in-memory: not so.)
+     */
+    c = megler_data_dir()[0] && !mg_flag("tables-in-memory") ? (u8 *)mg_mem_alloc_paged(META_CHUNK, megler_data_dir()) : NULL;
+    if (!c) c = (u8 *)mg_mem_alloc_fit(META_CHUNK, false);
     if (!c) {
         fitted = false;
         c = (u8 *)mg_mem_alloc(META_CHUNK);

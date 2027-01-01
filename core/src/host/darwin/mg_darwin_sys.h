@@ -71,7 +71,7 @@ void *mg_sys_mem_map(uint32_t entry, uint32_t off_lo, uint32_t off_hi, uint32_t 
  * A view of an entry at exactly `at` (free), no access until protected; NULL when refused. `copy`: vm_map's copy, the entry's
  * bytes as they are now; else the entry itself, what is written to it later included.
  */
-void *mg_sys_mem_map_at(uint32_t entry, uint32_t off_lo, uint32_t off_hi, uint32_t size, void *at, int copy);
+void *mg_sys_mem_map_at(uint32_t entry, uint32_t off_lo, uint32_t off_hi, uint32_t size, void *at, int copy, int over);
 /*
  * [at, at + size) of a view of the entry (from its offset off) made the process's own, in place and at once: vm_map's copy
  * of those bytes put over them (VM_FLAGS_OVERWRITE), each part with the access it has. 0, or -1.
@@ -80,7 +80,18 @@ int mg_sys_mem_privatize(uint32_t entry, uint32_t off_lo, uint32_t off_hi, void 
 void mg_sys_mem_free(uint32_t entry);
 /* Bytes of physical memory, and the bytes resident in this process now. */
 uint64_t mg_sys_physical_memory(void);
+/*
+ * The name of the file a region of this process's addresses views (libproc's proc_regionfilename, whose address is a
+ * 64-bit argument): its length, 0 where the region views none or iOS has no such call.
+ */
+int mg_sys_region_filename(uint32_t address, char *buf, uint32_t size);
 uint64_t mg_sys_resident(void);
+/*
+ * What of the machine's memory can still be had, by the kernel's own count (kern.memorystatus_level, a percentage: free
+ * pages and those it can take back, a file's, without ending anybody), which is what it ends processes by; 0 where it does
+ * not say.
+ */
+uint64_t mg_sys_available(void);
 
 /*
  * One conversion of printf, made by iOS's own snprintf: the core's printf (mg_ios_format.c) parses the format and fetches

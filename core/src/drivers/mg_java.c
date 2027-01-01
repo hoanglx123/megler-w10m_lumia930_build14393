@@ -18,8 +18,8 @@
  * megler_run_config.android_root, or the folder `android` in the package.
  *
  * Input is not delivered: it is asked for. The framework's main loop calls
- * pollInput between messages (every 8 ms at most), so megler_touch and the
- * rest only queue here, and everything that happens to the app happens on its
+ * pollInput between messages, so megler_touch and the rest only queue here
+ * and wake that loop, and everything that happens to the app happens on its
  * main thread. Stopping is the same: a flag the next poll sees, which
  * finishes every activity; the framework then calls exit, and the main loop
  * is told to end.
@@ -29,6 +29,7 @@
 
 #include "../artvm/mg_artvm.h"
 #include "../bionic/mg_bionic.h"
+#include "../bionic/mg_net.h"
 #include "../bionic/mg_fd.h"
 #include "../dvm/mg_dvm_internal.h"
 #include "../host/mg_host.h"
@@ -42,9 +43,11 @@
 #include "../run/mg_cpu.h"
 #include "../run/mg_ipc.h"
 #include "../run/mg_storage_use.h"
+#include "../run/mg_apart.h"
 #include "../zip/mg_zip.h"
 #include "mg_driver.h"
 #include "../adb/mg_adbd.h"
+#include "../adb/mg_sh.h"
 #include "../apk/mg_arsc.h"
 #include "mg_java.h"
 #include "mg_java_gfx.h"
@@ -65,21 +68,28 @@
  * Store with Google Play services hosted took the four of 16 there were before the WebView's, and its sign-in page had no
  * WebView. And Google Play services' splits (mount_gms_splits) and the modules it loads (Cronet, the ads, the maps,
  * Vision's): Play Store took 17 of the 20 there were on a Lumia 650 (0.1.0.684) before Google Play services' splits were
- * added too. Thirty-six places for them.
+ * added too. Thirty-six places for them, and as many as that again and more for those an app opens itself: its plugins' and skins', each stays open (AssetManager.opened).
  */
-#define MAX_APKS (FIRST_SPLIT_APK + MAX_SPLITS + 36)
+#define MAX_APKS (FIRST_SPLIT_APK + MAX_SPLITS + 100)
 /* Google Play services' splits an app that hosts them reads (mount_gms_splits): a bundle from Play Store has a few. */
 #define MAX_GMS_SPLITS 12
 
+/*
+ * Whether a frame of the app's has been drawn. A finger put on the screen before is none of the app's, with all it does until it goes: on Android the system's starting window is there then, or
+ * another app's, and takes it. Kept for the app it ended Kodi, whose own input asks its user interface what it can do with a touch before there is one, and it pressed whatever lay in that place
+ * where the start took long and the user was impatient.
+ */
+static volatile i32 g_frame_drawn;
 /* When the app's main thread began (main_thread): its first frame's time is said from there (mg_dvm_jit_cache_first_frame). */
 static u64 g_java_started_ns;
 
 /* The phases of an event as megler.AppRunner.deliver reads them. */
 enum { EV_DOWN = 0, EV_MOVE = 1, EV_UP = 2, EV_CANCEL = 3, EV_KEY = 4, EV_BACK = 5, EV_HOST_PAUSE = 6, EV_TEXT = 7, EV_INSETS = 8, EV_PHONE = 10, EV_SURFACE = 11,
-       EV_PICKED = 12, EV_MEMORY = 13, EV_MOUSE = 14, EV_DEVICES = 15, EV_JOY = 16, EV_REDRAW = 17 };
+       EV_PICKED = 12, EV_MEMORY = 13, EV_MOUSE = 14, EV_DEVICES = 15, EV_JOY = 16, EV_REDRAW = 17, EV_NOTIFIED = 18 };
 
 #define MAX_TEXT 512
 #define MAX_PHONE 64
+#define MAX_NOTIFIED 32
 #define MAX_PICKED 16
 
 static struct {
@@ -125,6 +135,7 @@ static struct {
     volatile i32 stop, exited, ended;
     int end_status;
     char end_reason[1600];
+    char dying[1600];                  /* why the app ends, should its handler of uncaught exceptions not come back (dyingOver) */
     mg_jobj *clipboard;
     mg_java_stats stats;
     /*
@@ -141,6 +152,12 @@ static struct {
     char *phone[MAX_PHONE];
     int nphone;
     /*
+     * What the user did with the app's notifications and it has not taken yet, oldest first (megler_notification_answer):
+     * "<key>\n<what>\n<reply>", as megler.Notifications reads them. One EV_NOTIFIED event each.
+     */
+    char *notified[MAX_NOTIFIED];
+    int nnotified;
+    /*
      * The answers of the phone's picker and camera the app has not taken yet (megler_pick_done): "<id>\n<status>\n" and the
      * name of each file followed by '\n', as Native.pickAnswer hands them to megler.Pickers. One EV_PICKED event each.
      */
@@ -154,6 +171,8 @@ static struct {
     /* The battery as the app was last told of it by a broadcast (at the start: as it was then), and the core's count of its changes at that time. */
     mg_battery battery;
     u32 battery_changes;
+    u64 battery_told;                  /* when that was (mg_time_monotonic_ns) */
+    bool battery_low_said;             /* ACTION_BATTERY_LOW was sent, or it was low at the start: ACTION_BATTERY_OKAY is to come */
     /* The network as the app was last told of it (at the start: as it was then), and the core's count of its changes at that time. */
     mg_network network;
     u32 network_changes;
@@ -197,6 +216,41 @@ static const char *text_of(mg_jobj *s)
 /* The phone's look (megler_set_theme): its accent colour, 0 for none, and whether it is dark. */
 static volatile i32 g_theme_accent, g_theme_night;
 
+/* The phone's modem firmware (megler_set_radio_version): Build.getRadioVersion, the property gsm.version.baseband. */
+static char g_radio_version[128];
+
+/*
+ * Who says a line of the log: with a file "log-where-<words>" in the flags folder each of the app's lines (and Google Play services') that has those words is followed by the
+ * Java stack of the thread that logged it ("java.lang.Exception: Stack trace", System.err). Up to four such files.
+ */
+static char g_log_where[4][80];
+static volatile i32 g_log_wheres = -1;
+
+static void log_where_one(const char *rest, void *user)
+{
+    int *n = (int *)user;
+    if (*n < (int)MG_COUNT(g_log_where) && rest[0]) snprintf(g_log_where[(*n)++], sizeof(g_log_where[0]), "%s", rest);
+}
+
+static void log_where(const char *msg)
+{
+    static MG_THREAD_LOCAL bool inside;
+    int i;
+    if (g_log_wheres < 0) {
+        int n = 0;
+        mg_flags_each("log-where-", log_where_one, &n);
+        g_log_wheres = n;
+    }
+    for (i = 0; i < g_log_wheres && !inside; i++)
+        if (strstr(msg, g_log_where[i])) {
+            mg_jvalue r;
+            r.j = 0;
+            inside = true;
+            if (!mg_dvm_call_static("java/lang/Thread", "dumpStack", "()V", NULL, &r)) mg_dvm_clear_pending();
+            inside = false;
+        }
+}
+
 /*
  * log(int priority, String tag, String msg): Android's priorities, 2 verbose to 7 assert, as logcat letters them. A line of
  * the layer's log holds 1 KB, and a message with a stack trace is longer: it goes in pieces, each cut at the end of one of its
@@ -222,12 +276,33 @@ N(Native_log)
         at += n;
         if (at < len && msg[at] == '\n') at++;
     } while (at < len && ++piece < 64);
+    if (g_log_wheres) log_where(msg);
 }
 
 static mg_jobj *bytes_of(const u8 *data, size_t size)
 {
     mg_jobj *a = mg_dvm_new_array("[B", (i32)size);
     if (a && size) memcpy(a->u.arr.data, data, size);
+    return a;
+}
+
+/* A file, whole, read into the array itself; null where it cannot be, or does not begin with those bytes. */
+static mg_jobj *bytes_of_file(const char *path, const u8 *begins, size_t nbegins)
+{
+    mg_file *f = mg_file_open(path, MG_O_READ, NULL);
+    mg_stat st;
+    mg_jobj *a = NULL;
+    size_t got = 0;
+    if (!f) return NULL;
+    if (mg_file_stat(f, &st) && st.size >= nbegins && st.size <= 0x7FFFFFFFu && (a = mg_dvm_new_array("[B", (i32)st.size)) != NULL && a->u.arr.data) {
+        while (got < (size_t)st.size) {
+            const i64 r = mg_file_read(f, (u8 *)a->u.arr.data + got, (size_t)st.size - got, NULL);
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
+        if (got != (size_t)st.size || memcmp(a->u.arr.data, begins, nbegins) != 0) a = NULL;
+    }
+    mg_file_close(f);
     return a;
 }
 
@@ -433,11 +508,26 @@ static void list_one(const mg_zip_entry *e, void *user)
     l->names[l->n++][len] = 0;
 }
 
-/* megler.Native.dnsServers: the phone's name servers (mg_net_dns_servers), for LinkProperties.getDnsServers. */
+/* megler.Native.traffic: what went over the app's sockets since its process started (mg_net_traffic), for android.net.TrafficStats. */
+/* sharedMemory(name, size), sharedMemorySize(fd), sharedMemoryProtect(fd, prot): ashmem for android.os.SharedMemory, which maps it by mmap as native code does. */
+N(Native_sharedMemory) { c->ret.i = mg_fd_shm_create(text_of(c->args[0].l), (u64)(u32)c->args[1].i); }
+N(Native_sharedMemorySize) { c->ret.i = (i32)mg_fd_shm_size(c->args[0].i); }
+N(Native_sharedMemoryProtect) { c->ret.z = mg_fd_shm_set_prot(c->args[0].i, c->args[1].i) == 0; }
+
+N(Native_traffic)
+{
+    i64 count[4];
+    mg_jobj *a = mg_dvm_new_array("[J", 4);
+    mg_net_traffic(count);
+    if (a) memcpy(a->u.arr.data, count, sizeof(count));
+    c->ret.l = a;
+}
+
+/* megler.Native.dnsServers: the phone's name servers (mg_net_dns_servers), for LinkProperties.getDnsServers. The flag no-dns-servers: none, to compare. */
 N(Native_dnsServers)
 {
     char servers[8][48];
-    int n = mg_net_dns_servers(servers, 8), i;
+    int n = mg_flag("no-dns-servers") ? 0 : mg_net_dns_servers(servers, 8), i;
     mg_jobj *a = mg_dvm_new_array("[Ljava/lang/String;", n);
     for (i = 0; a && i < n; i++) a->u.oarr.v[i] = mg_dvm_new_string(servers[i]);
     c->ret.l = a;
@@ -515,61 +605,116 @@ N(Native_mapApkFile) { c->ret.l = apk_view(c->args[0].i, text_of(c->args[1].l));
  * another package's resources in the app (Google Play services' 84 MB table, of which the phone's language and English
  * are a tenth: apk/mg_arsc.h says why).
  */
+/* The languages of a String[], each as a resource table names it, eight at most: how many. `joined`: "-ru-en". */
+typedef struct table_languages {
+    char names[8][8], joined[80];
+    const char *langs[8];
+    int n;
+} table_languages;
+static void languages_of(mg_jobj *list, table_languages *t)
+{
+    int i;
+    memset(t, 0, sizeof(*t));
+    for (i = 0; list && i < (int)list->u.oarr.len && t->n < 8; i++)
+        if (list->u.oarr.v[i]) {
+            const char *l = text_of(list->u.oarr.v[i]);
+            size_t at = strlen(t->joined);
+            if (!*l || strspn(l, "abcdefghijklmnopqrstuvwxyz") != strlen(l)) continue;
+            mg_strlcpy(t->names[t->n], l, sizeof(t->names[0]));
+            t->langs[t->n] = t->names[t->n];
+            snprintf(t->joined + at, sizeof(t->joined) - at, "-%s", t->names[t->n]);
+            t->n++;
+        }
+}
+/* The name an APK's file has, for the log. */
+static const char *apk_name(int apk)
+{
+    const char *file = strrchr(J.apk_path[apk], '/');
+    if (!file) file = strrchr(J.apk_path[apk], '\\');
+    return file ? file + 1 : J.apk_path[apk];
+}
+/* Where a table cut to the languages is kept (readApkResourceTable, below), to be freed; NULL for one that is not. */
+static char *kept_table(int apk, const mg_zip_entry *e, const table_languages *t)
+{
+    return e->usize >= (mg_flag("cut-tables") ? 0 : 1u << 20) && t->n ? mg_sprintf("%s.%08x%s.arsc", J.apk_path[apk], (unsigned)e->crc, t->joined) : NULL;
+}
+
+/*
+ * viewApkResourceTable(apk, languages): the table readApkResourceTable cut and kept at an earlier start, viewed where it is,
+ * as a direct java.nio.ByteBuffer, for the process's life; null where none is kept yet or it cannot be viewed. Google Play
+ * services' are 9.6 MB, and were a byte[] in the heap of every app that has them in its process, which is nearly every app:
+ * as much memory of each app's own, and more for the collector to go round. A view's pages are the file's, the same for all
+ * of them, and Windows takes back what it needs.
+ */
+N(Native_viewApkResourceTable)
+{
+    const int apk = c->args[0].i;
+    const mg_zip_entry *e;
+    table_languages t;
+    mg_file *f;
+    mg_stat st;
+    void *base = NULL;
+    size_t mapped = 0;
+    const u8 *b = NULL;
+    char *kept;
+    c->ret.l = NULL;
+    if (apk < 0 || apk >= MAX_APKS || !J.apk_open[apk] || mg_flag("no-table-views")) return;
+    e = mg_zip_find(&J.apk[apk], "resources.arsc");
+    if (!e) return;
+    languages_of(c->args[1].l, &t);
+    if (!(kept = kept_table(apk, e, &t))) return;
+    f = mg_file_open(kept, MG_O_READ, NULL);
+    if (f && mg_file_stat(f, &st) && st.size >= 12 && st.size <= 0x7FFFFFFFu) b = (const u8 *)mg_file_read_view(f, 0, (size_t)st.size, &base, &mapped);
+    if (f) mg_file_close(f);
+    /* (A table's first chunk is the whole of it: RES_TABLE_TYPE, its header's 12 bytes, and its size.) */
+    if (b && b[0] == 2 && b[1] == 0 && b[2] == 12 && b[3] == 0 && ((u32)b[4] | (u32)b[5] << 8 | (u32)b[6] << 16 | (u32)b[7] << 24) == (u32)st.size) {
+        mg_atomic_add(&g_apk_viewed_kb, (i32)(MG_ALIGN_UP(mapped, (size_t)65536) >> 10));
+        mg_info("java: %s's resource table: %u KB with the languages the app has (%s), as cut before, viewed where it is kept", apk_name(apk), (unsigned)(st.size >> 10), t.joined + 1);
+        c->ret.l = mg_jni_new_direct_buffer((void *)b, (i64)st.size);
+    } else if (base) {
+        mg_section_unmap(base, mapped);
+    }
+    free(kept);
+}
+
 N(Native_readApkResourceTable)
 {
-    int apk = c->args[0].i, n = 0, i;
-    mg_jobj *list = c->args[1].l;
-    char names[8][8], joined[80];
-    const char *langs[8], *file;
+    const int apk = c->args[0].i;
+    table_languages t;
+    const char *file;
     const mg_zip_entry *e;
     size_t size = 0, cut_size = 0;
     u8 *data, *cut;
-    char *kept = NULL;
+    char *kept;
     c->ret.l = NULL;
     if (apk < 0 || apk >= MAX_APKS || !J.apk_open[apk]) return;
     e = mg_zip_find(&J.apk[apk], "resources.arsc");
     if (!e) return;
-    joined[0] = 0;
-    for (i = 0; list && i < (int)list->u.oarr.len && n < 8; i++)
-        if (list->u.oarr.v[i]) {
-            const char *l = text_of(list->u.oarr.v[i]);
-            size_t at = strlen(joined);
-            if (!*l || strspn(l, "abcdefghijklmnopqrstuvwxyz") != strlen(l)) continue;
-            mg_strlcpy(names[n], l, sizeof(names[n]));
-            langs[n] = names[n];
-            snprintf(joined + at, sizeof(joined) - at, "-%s", names[n]);
-            n++;
-        }
-    file = strrchr(J.apk_path[apk], '/');
-    if (!file) file = strrchr(J.apk_path[apk], '\\');
-    file = file ? file + 1 : J.apk_path[apk];
+    languages_of(c->args[1].l, &t);
+    file = apk_name(apk);
     /*
      * The table cut down is kept beside the APK, named for the table's CRC-32 and the languages, and read from there the next
      * time, by every app: Google Play services' 84 MB were read and cut at every app's start (0.7 s on the phone), for the
      * same 9 MB each time. The APK is in the services' shared folder, which all of Megler's packages can write to.
      */
-    if (e->usize >= (1u << 20) && n) {
-        size_t have = 0;
-        u8 *bytes;
-        kept = mg_sprintf("%s.%08x%s.arsc", J.apk_path[apk], (unsigned)e->crc, joined);
-        bytes = mg_file_read_all(kept, &have);
-        if (bytes && have >= 12 && bytes[0] == 2 && bytes[1] == 0) {
-            c->ret.l = bytes_of(bytes, have);
-            mg_info("java: %s's resource table: %u KB with the languages the app has (%s), as cut before", file, (unsigned)(have >> 10), joined + 1);
-            free(bytes);
+    if ((kept = kept_table(apk, e, &t)) != NULL) {
+        static const u8 table[] = { 2, 0, 12, 0 };        /* RES_TABLE_TYPE, its header's size */
+        mg_jobj *have = bytes_of_file(kept, table, sizeof(table));
+        if (have) {
+            c->ret.l = have;
+            mg_info("java: %s's resource table: %u KB with the languages the app has (%s), as cut before", file, (unsigned)(have->u.arr.len >> 10), t.joined + 1);
             free(kept);
             return;
         }
-        free(bytes);
     }
     if (!(data = mg_zip_read(&J.apk[apk], e, 256u << 20, &size))) {
         free(kept);
         return;
     }
-    cut = size >= (1u << 20) && n ? mg_arsc_keep_languages(data, size, langs, n, &cut_size) : NULL;
+    cut = size >= (mg_flag("cut-tables") ? 0 : 1u << 20) && t.n ? mg_arsc_keep_languages(data, size, t.langs, t.n, &cut_size) : NULL;
     if (cut) {
         mg_info("java: %s's resource table: %u KB, %u KB with the languages the app has (%s)", file, (unsigned)(size >> 10), (unsigned)(cut_size >> 10),
-                joined + 1);
+                t.joined + 1);
         c->ret.l = bytes_of(cut, cut_size);
         if (kept) {
             /* Written aside and renamed: another app may read it meanwhile, or write it too. */
@@ -694,11 +839,58 @@ N(Native_gmsSplitPaths)
  * Looper.prepare() and every turn of a message loop: the thread's native
  * looper, for native code that watches descriptors on its UI thread
  * (ALooper_forThread, ALooper_addFd). See ndk/mg_ndk.h. nativeLooperPoll
- * answers whether there is one, which is what makes an idle loop of a thread
- * other than the main one come round every 8 ms instead of sleeping.
+ * answers whether there is one: an idle loop of its thread waits in it then
+ * (nativePollOnce), not in its queue's own wait().
  */
 N(Native_looperPrepare) { (void)c; mg_looper_java_thread(); }
 N(Native_looperPoll) { c->ret.z = mg_looper_poll_thread(); }
+
+/*
+ * android.os.MessageQueue's native half: where the main thread's loop waits for its next message, and that of a thread native code
+ * watches descriptors on (ndk/mg_ndk.h, mg_java_wait). The main loop's is woken by whatever the shell has for it (push_event and
+ * the few beside it). Until 2026-12-25 both waited 8 ms at most and looked again: 65 to 120 wakes a second of an app with
+ * nothing to do, 3 to 5% of a core of the HP Elite x3 each, and a touch that waited up to 8 ms for its turn.
+ */
+static mg_java_wait *volatile g_main_wait;
+static volatile i32 g_main_idle_ms, g_main_idle_since;     /* what it has waited there, and since when it does now (ms of the clock, never 0; 0: it does not) */
+static MG_THREAD_LOCAL u64 t_poll_ns;        /* what the thread has waited in nativePollOnce so far (the frames' meter: idle) */
+
+static void main_wake(void) { mg_java_wait_wake(g_main_wait); }
+
+#define QUEUE_WAIT(a) ((mg_java_wait *)(mg_addr)(a).j)
+N(Queue_init) { c->ret.j = (i64)(mg_addr)mg_java_wait_new(); }
+N(Queue_destroy) { mg_java_wait_free(QUEUE_WAIT(c->args[0])); }
+N(Queue_pollOnce)
+{
+    mg_java_wait *w = QUEUE_WAIT(c->args[0]);
+    const bool main = w == g_main_wait;
+    const u64 began = mg_time_monotonic_ns();
+    u64 took;
+    if (main) g_main_idle_since = (i32)(u32)(began / 1000000u) | 1;
+    if (!mg_artvm_routed()) mg_dvm_wait_noted(c->self);
+    mg_java_wait_poll(w, c->args[1].i);
+    if (!mg_artvm_routed()) mg_dvm_wait_noted(NULL);
+    took = mg_time_monotonic_ns() - began;
+    t_poll_ns += took;
+    if (main) {
+        g_main_idle_since = 0;
+        mg_atomic_add(&g_main_idle_ms, (i32)(took / 1000000u));
+    }
+}
+N(Queue_wake) { mg_java_wait_wake(QUEUE_WAIT(c->args[0])); }
+N(Queue_isPolling) { c->ret.z = mg_java_wait_polling(QUEUE_WAIT(c->args[0])); }
+N(Queue_watch) { mg_java_wait_watch(QUEUE_WAIT(c->args[0]), c->args[1].i, c->args[2].i); }
+/* The next descriptor with something for its listener: its number in the upper half, the events in the lower; 0: none. */
+N(Queue_event)
+{
+    int fd = 0, events = 0;
+    c->ret.j = mg_java_wait_event(QUEUE_WAIT(c->args[0]), &fd, &events) ? (i64)fd << 32 | (u32)events : 0;
+}
+/* mainLoopWaits(ptr): the main thread's queue's. */
+N(Native_mainLoopWaits)
+{
+    if (!mg_atomic_cas_ptr((void *volatile *)&g_main_wait, NULL, QUEUE_WAIT(c->args[0]))) mg_main_loop_wake = main_wake;
+}
 N(Native_nothing) { (void)c; }
 N(Native_dataDir) { c->ret.l = mg_dvm_new_string(mg_fs_internal_dir()); }
 N(Native_externalDir) { c->ret.l = mg_dvm_new_string(mg_fs_external_dir()); }
@@ -730,6 +922,29 @@ N(Native_processScope)
         mg_mmap_census_line(when);
     }
 }
+/*
+ * shareCode(how): whether the class loader made next, one of the app's other processes', is to go without the app's compiled code, which each loader maps for itself: 90 MB
+ * of addresses for Edge, once for every renderer, of the 2 GB they all have together here (site reports #399, #400). 1: it is (a sandboxed process, which runs little
+ * Java); 2: where addresses are few by now; 0: over. A 64-bit process has addresses enough. ART alone maps any (artvm/mg_artvm.c).
+ */
+N(Native_shareCode)
+{
+    bool on = c->args[0].i == 1;
+    if (sizeof(void *) == 8) return;
+    if (c->args[0].i == 2) {
+        u32 free_mb = 0, largest, reserved, committed;
+        on = mg_host_address_space(&free_mb, &largest, &reserved, &committed) && free_mb < 500;
+        if (on) mg_info("java: %u MB of addresses are free: the process made now goes without a mapping of the app's compiled code of its own", (unsigned)free_mb);
+    }
+    mg_artvm_share_code(on);
+}
+/* mayLeave(on), leaveWait(throwable): the wait of a thread that says it may be is left from outside, with that exception (dvm/mg_dvm_internal.h, mg_dvm_leave_wait; ART's: tools/android9-art/patch-art.py, "leavewait"). */
+N(Native_mayLeave)
+{
+    if (mg_artvm_routed()) mg_artvm_may_leave(c->args[0].z);
+    else mg_dvm_may_leave(c->args[0].z);
+}
+N(Native_leaveWait) { c->ret.z = c->args[0].l && (mg_artvm_routed() ? mg_artvm_leave_wait(c->args[0].l) : mg_dvm_leave_wait(c->args[0].l)); }
 /* processEnded(scope): that process has ended (megler.Processes.end); what it held goes back (mg_bionic_end_process). */
 N(Native_processEnded) { mg_bionic_end_process(mg_dvm_library_scope(c->args[0].i)); }
 /* fdProcess(fd, scope): the descriptor is that process's own from now on (mg_fd_set_process); scope 0, the app's. */
@@ -755,6 +970,20 @@ static void process_exited(int ld_scope, int status)
                 mg_dvm_pending() ? mg_dvm_class_name(mg_dvm_pending()) : "megler.Processes.exited did not run");
         mg_dvm_clear_pending();
     }
+}
+/*
+ * That thread, or another that stops with its process (mg_libc_misc.c, process_park), stood in the middle of loading a library: java.lang.Runtime's monitor
+ * is let go of, which Runtime.load and loadLibrary hold and every later loading in the app would have waited for.
+ */
+static void process_loading_left(int ld_scope)
+{
+    mg_jvalue runtime;
+    int n = 0;
+    runtime.j = 0;
+    if (mg_dvm_call_static("java/lang/Runtime", "getRuntime", "()Ljava/lang/Runtime;", NULL, &runtime) && runtime.l)
+        while (n < 64 && (mg_artvm_routed() ? mg_artvm_monitor_exit(runtime.l) : mg_dvm_monitor_exit(runtime.l))) n++;
+    mg_dvm_clear_pending();
+    mg_info("java: the process of scope %d ended as a library of its was being loaded: Runtime's monitor is let go of (held %d times)", ld_scope, n);
 }
 /* Whether the app is one of the platform's own (its manifest's sharedUserId is android.uid.system: Android's Settings), which
    counts on the platform's services being there (android.os.ServiceManager). */
@@ -815,8 +1044,148 @@ N(Native_displayRotation)
     c->ret.i = s.rotation & 3;
 }
 N(Native_uptimeNanos) { c->ret.j = (i64)mg_time_monotonic_ns(); }
+N(SystemClock_threadNanos) { c->ret.j = (i64)mg_thread_cpu_ns(NULL); }
+/*
+ * Google Play services' boot, put off. megler.MicroG gives them Android's BOOT_COMPLETED and CHECKIN in every app's process that hosts
+ * them, as soon as their Application is made there: their modules' boot work, one of a BlackBerry Leap's two cores for some 20 s,
+ * just as the app makes its first page. Play Store's came after 11 to 21 s with it and 10 to 12 without. On Android it is done
+ * once after the phone's start, in processes of their own. So where it is dear it waits until the app has started and the process
+ * is quiet: MicroG.boot asks for the flag gms-no-boot first and is told that it is there; later, on the main thread, it is
+ * called again and told that it is not. A first sign-in waits for their check-in: nothing is put off before there was one.
+ *
+ * On BlackBerry 10 and Windows, but for the flag gms-boot-at-once; elsewhere with the flag gms-boot-later.
+ *
+ * And when that time has come, it is all of a boot only where one is owed (mg_run_services_boot_due: once a day); else MicroG.boot,
+ * which asks for that as the flag gms-boot-messages, only has the connection made that the app's cloud messages come over.
+ */
+#define BOOT_AFTER_NS 8000000000ull     /* after the first frame, no sooner */
+#define BOOT_QUIET_NS 2000000000ull     /* so long the process has used less than */
+#define BOOT_QUIET_OF 3                 /* ... a third of a core */
+#define BOOT_LATEST_NS 45000000000ull   /* a game that draws all the time is never quiet: then all the same */
+#define BOOT_TAKES_LEAST_NS 12000000000ull /* done, when the process is quiet again after it, no sooner (an HP Elite x3: 10 to 11 s of work) ... */
+#define BOOT_TAKES_NS 40000000000ull    /* ... or, never quiet, when it has lived so long after it */
+enum { BOOT_NOT_ASKED, BOOT_HELD, BOOT_DUE, BOOT_DONE };
+static volatile i32 g_gms_boot;
+static volatile i32 g_gms_boot_whole;   /* 0 not asked yet, 1 all of a boot is owed here, 2 the messages alone */
+
+static bool gms_boot_messages(void)
+{
+    if (!g_gms_boot_whole)
+        g_gms_boot_whole = g_gms_boot != BOOT_NOT_ASKED && !mg_flag_kept("gms-boot-whole")
+            && !mg_run_services_boot_due(megler_storage_dir(), mg_run_config()->gms_apk_path, mg_fs_package()) ? 2 : 1;
+    return g_gms_boot_whole == 2;
+}
+
+static MG_HOSTCB void gms_boot_wait(void *arg)
+{
+    const u64 held = mg_time_monotonic_ns();
+    u64 first = 0, at = held, cpu = mg_process_cpu_ns();
+    (void)arg;
+    for (;;) {
+        u64 now;
+        mg_sleep_ns(500000000ull);
+        if (mg_run_over()) return;
+        now = mg_time_monotonic_ns();
+        if (!first && mg_cpu_marked(MG_CPU_FIRST_FRAME)) first = now;
+        if (now - held >= BOOT_LATEST_NS) break;
+        if (now - at < BOOT_QUIET_NS) continue;
+        {
+            const u64 used = mg_process_cpu_ns();
+            const bool quiet = (used - cpu) * BOOT_QUIET_OF < now - at;
+            at = now;
+            cpu = used;
+            if (quiet && first && now - first >= BOOT_AFTER_NS) break;
+        }
+    }
+    mg_atomic_xchg(&g_gms_boot, BOOT_DUE);
+    main_wake();
+    if (gms_boot_messages()) {
+        mg_info("java: ... and are not told of Android's boot here: it was done today; what the app's cloud messages need is there now, %.1f s after its start asked for it",
+                (double)(mg_time_monotonic_ns() - held) / 1e9);
+        return;
+    }
+    mg_info("java: Google Play services are told of Android's boot now, %.1f s after they asked for it", (double)(mg_time_monotonic_ns() - held) / 1e9);
+    {
+        /* (Written down as done only then: an app closed in the middle of it leaves it to the next one.) */
+        const u64 told = mg_time_monotonic_ns();
+        for (;;) {
+            u64 now;
+            at = mg_time_monotonic_ns();
+            cpu = mg_process_cpu_ns();
+            for (now = at; now - at < BOOT_QUIET_NS; now = mg_time_monotonic_ns()) {
+                mg_sleep_ns(500000000ull);
+                if (mg_run_over()) return;
+            }
+            if (now - told >= BOOT_TAKES_NS || (now - told >= BOOT_TAKES_LEAST_NS && (mg_process_cpu_ns() - cpu) * BOOT_QUIET_OF < now - at)) break;
+        }
+    }
+    mg_run_services_boot_done(megler_storage_dir(), mg_run_config()->gms_apk_path);
+}
+
+/* Whether MicroG.boot is to leave it for now (the caller says so to it as the flag gms-no-boot). */
+static bool gms_boot_hold(void)
+{
+    mg_thread *t;
+#if defined(__QNXNTO__) || MG_HOST_WINDOWS
+    if (mg_flag_kept("gms-boot-at-once")) return false;
+#else
+    if (!mg_flag_kept("gms-boot-later")) return false;
+#endif
+    if (g_gms_boot != BOOT_NOT_ASKED) return g_gms_boot == BOOT_HELD;
+    if (!strcmp(mg_fs_package(), "com.google.android.gms") || !mg_run_services_settled(megler_storage_dir(), mg_fs_package())) return false;
+    mg_atomic_xchg(&g_gms_boot, BOOT_HELD);
+    t = mg_thread_start(gms_boot_wait, NULL, (size_t)64 << 10, "gms-boot");
+    if (!t) {
+        mg_atomic_xchg(&g_gms_boot, BOOT_DONE);
+        return false;
+    }
+    mg_thread_detach(t);
+    mg_info("java: ... not yet: their boot work waits until the app has started and is quiet (no flag gms-no-boot is there)");
+    return true;
+}
+
+/* On the main thread, at its next look for input: the boot that is due. */
+static void gms_boot_news(void)
+{
+    mg_jvalue g;
+    if (mg_atomic_cas(&g_gms_boot, BOOT_DUE, BOOT_DONE) != BOOT_DUE) return;
+    g.j = 0;
+    if (!mg_dvm_call_static("megler/MicroG", "get", "()Lmegler/MicroG;", NULL, &g) || (g.l && !mg_dvm_call_virtual(g.l, "boot", "()V", NULL, NULL))) {
+        mg_warn("java: Google Play services were not told of Android's boot: %s", mg_dvm_pending() ? mg_dvm_class_name(mg_dvm_pending()) : "megler.MicroG.boot did not run");
+        mg_dvm_clear_pending();
+    }
+}
+
 /* flag(name): a switch for trying something on the phone (mg_flag): a file of that name in the data folder's flags. */
-N(Native_flag) { c->ret.z = mg_flag_kept(text_of(c->args[0].l)); }
+N(Native_flag)
+{
+    const char *name = text_of(c->args[0].l);
+#if defined(MG_APPX_XBOX)
+    /* AppRunner handles the wheel separately. Send primary drags as touch in Play Store. */
+    if (name && !strcmp(name, "mouse-as-touch") && !strcmp(J.package, "com.android.vending")) {
+        c->ret.z = true;
+        return;
+    }
+#endif
+#if defined(__APPLE__)
+    /* (With ART Google Play services run in a process of their own on iOS, whose processes have 750 MB of addresses: Reddit and the Play
+       Store with them in theirs ended within a minute on an iPad 2. The flag no-gms-process: in the app's.) */
+    if (name && !strcmp(name, "gms-process") && mg_artvm_flagged() && !mg_flag("no-gms-process")) {
+        c->ret.z = true;
+        return;
+    }
+#endif
+    c->ret.z = mg_flag_kept(name) || (name && !strcmp(name, "gms-no-boot") && gms_boot_hold()) || (name && !strcmp(name, "gms-boot-messages") && gms_boot_messages());
+}
+/* gmsApart(what): Google Play services in a process of their own for an app that needs its addresses (run/mg_apart.h): 0 whether this app is to have
+   them so, 1 a run that has them so begins, 2 they run in this process. */
+N(Native_gmsApart)
+{
+    const i32 what = c->args[0].i;
+    c->ret.z = what == 0 && mg_apart_wanted();
+    if (what == 1) mg_apart_begins();
+    else if (what == 2) mg_apart_hosted();
+}
 N(Native_systemProperty)
 {
     const char *name = c->args[0].l ? text_of(c->args[0].l) : NULL;
@@ -957,17 +1326,42 @@ static void Native_checkPartial(mg_jcall *c);
  * ACTION_POWER_CONNECTED or ACTION_POWER_DISCONNECTED when it went between running on its battery and not; the
  * framework's megler.Broadcasts sends them (the overlay's batteryChanged). What is compared is what the app was told last
  * with what is there now, so a battery that changed and changed back between two looks is no news, and nothing is sent
- * more often than the charge, the status or the plug changes.
+ * more often than the charge, the status or the plug changes. The microampere-hours in it, which change by the second where
+ * the phone counts them, are news of their own only when ten seconds are past since the last: they stay to be looked at.
+ *
+ * And what else Android says of it: that it is charging or no more (BatteryManager.ACTION_CHARGING, ACTION_DISCHARGING), that
+ * it is low, at 15 of 100 and on its own, and, once that was said, that it is all right again, at 20 (ACTION_BATTERY_LOW, _OKAY).
  */
+enum { POWER_ON = 1, POWER_OFF = 2, CHARGE_ON = 4, CHARGE_OFF = 8, CHARGE_LOW = 16, CHARGE_OKAY = 32 };
+static bool charges(const mg_battery *b) { return b->plugged && (b->status == 2 || b->status == 5); }
+static bool runs_low(const mg_battery *b) { return !b->plugged && b->present && b->status != 1 && b->level * 100 / b->scale <= 15; }
+
 static void battery_news(void)
 {
     mg_battery now;
     mg_jvalue power;
-    J.battery_changes = mg_battery_changes();
+    const u32 changes = mg_battery_changes();
+    const u64 at = mg_time_monotonic_ns();
     mg_battery_read(&now);
-    if (now.level == J.battery.level && now.scale == J.battery.scale && now.status == J.battery.status && now.plugged == J.battery.plugged) return;
+    if (now.level == J.battery.level && now.scale == J.battery.scale && now.status == J.battery.status && now.plugged == J.battery.plugged) {
+        if (now.charge_uah == J.battery.charge_uah) {
+            J.battery_changes = changes;
+            return;
+        }
+        if (at - J.battery_told < 10000000000ull) return;
+    }
+    J.battery_changes = changes;
+    J.battery_told = at;
     power.j = 0;
-    power.i = (now.plugged != 0) == (J.battery.plugged != 0) ? 0 : now.plugged ? 1 : 2;
+    power.i = (now.plugged != 0) == (J.battery.plugged != 0) ? 0 : now.plugged ? POWER_ON : POWER_OFF;
+    if (charges(&now) != charges(&J.battery)) power.i |= charges(&now) ? CHARGE_ON : CHARGE_OFF;
+    if (runs_low(&now) && !runs_low(&J.battery)) {
+        power.i |= CHARGE_LOW;
+        J.battery_low_said = true;
+    } else if (J.battery_low_said && now.level * 100 / now.scale >= 20) {
+        power.i |= CHARGE_OKAY;
+        J.battery_low_said = false;
+    }
     J.battery = now;
     if (!mg_dvm_call_static("megler/Broadcasts", "batteryChanged", "(I)V", &power, NULL)) {
         mg_note_once("java: the battery changed and the app was not told: %s", mg_dvm_pending() ? mg_dvm_class_name(mg_dvm_pending()) : "megler.Broadcasts.batteryChanged did not run");
@@ -1044,19 +1438,59 @@ static void media_volume_news(void)
 
 /*
  * An activity another app asked for (megler_start_activity, from the shell's thread): kept until the main loop next asks
- * for input, which hands it to megler.AppRunner.startRequested on the app's main thread. The latest ask wins.
+ * for input, which hands it to megler.AppRunner.startRequested on the app's main thread. Of activities the latest ask wins;
+ * requests for the app out of sight (MEGLER_BACKGROUND_PREFIX) are each another app's, and every one is kept: Google Play
+ * services started for three apps at once took one's channel up and left the others waiting for a minute.
  */
-static char g_requested_activity[200];
-static volatile i32 g_activity_requested;
+#define REQUESTS_MOST 16
+static char g_requests[REQUESTS_MOST][200];
+static int g_nrequests;                      /* the oldest first */
+static volatile i32 g_activity_requested;    /* there is one */
 static mg_lock g_requested_lock = MG_LOCK_INIT;
+
+/* (That there are messages for the app, MEGLER_PUSH_REQUEST, is one of these: it takes no activity's place, or the app would open its first page instead of the chat its user pressed.) */
+static bool out_of_sight(const char *request)
+{
+    return !strncmp(request, MEGLER_BACKGROUND_PREFIX, sizeof(MEGLER_BACKGROUND_PREFIX) - 1) || !strcmp(request, MEGLER_PUSH_REQUEST);
+}
+
+static void request_drop(int i)
+{
+    memmove(g_requests[i], g_requests[i + 1], sizeof(g_requests[0]) * (size_t)(g_nrequests - i - 1));
+    g_nrequests--;
+}
+
+/* The next one taken: an activity before what is asked out of sight, as an app started for one of its own starts with that. */
+bool mg_java_request_take(char *name, size_t size)
+{
+    int i;
+    bool any = false;
+    if (!g_activity_requested) return false;
+    mg_lock_acquire(&g_requested_lock);
+    for (i = 0; i < g_nrequests && out_of_sight(g_requests[i]); i++) { }
+    if (i == g_nrequests) i = 0;
+    if (g_nrequests) {
+        mg_strlcpy(name, g_requests[i], size);
+        request_drop(i);
+        any = true;
+    }
+    mg_atomic_xchg(&g_activity_requested, g_nrequests ? 1 : 0);
+    mg_lock_release(&g_requested_lock);
+    return any;
+}
 
 void mg_java_start_activity(const char *activity_class)
 {
+    int i;
     if (!activity_class || !activity_class[0]) return;
     mg_lock_acquire(&g_requested_lock);
-    mg_strlcpy(g_requested_activity, activity_class, sizeof(g_requested_activity));
-    mg_lock_release(&g_requested_lock);
+    for (i = g_nrequests - 1; i >= 0; i--)
+        if (out_of_sight(activity_class) ? !strcmp(g_requests[i], activity_class) : !out_of_sight(g_requests[i])) request_drop(i);
+    if (g_nrequests == REQUESTS_MOST) request_drop(0);
+    mg_strlcpy(g_requests[g_nrequests++], activity_class, sizeof(g_requests[0]));
     mg_atomic_xchg(&g_activity_requested, 1);
+    mg_lock_release(&g_requested_lock);
+    main_wake();
     mg_info("java: another app asks for the activity %s", activity_class);
 }
 
@@ -1064,10 +1498,7 @@ static void requested_activity(void)
 {
     char name[200];
     mg_jvalue arg;
-    if (!g_activity_requested || mg_atomic_cas(&g_activity_requested, 1, 0) != 1) return;
-    mg_lock_acquire(&g_requested_lock);
-    mg_strlcpy(name, g_requested_activity, sizeof(name));
-    mg_lock_release(&g_requested_lock);
+    if (!mg_java_request_take(name, sizeof(name))) return;
     arg.j = 0;
     arg.l = mg_dvm_new_string(name);
     if (!mg_dvm_call_static("megler/AppRunner", "startRequested", "(Ljava/lang/String;)V", &arg, NULL)) {
@@ -1095,6 +1526,44 @@ static void surface_news(void)
     push_event(EV_SURFACE, (int)s.seq, 0, 0);
 }
 
+/* The surface an app starts on, which is no news to it: how the NDK describes the device to its native code (AConfiguration). Whether it is another than before. */
+static bool surface_first(void)
+{
+    mg_surface s;
+    bool other;
+    mg_run_surface(&s);
+    other = s.seq != J.surface_seq;
+    J.surface_seq = s.seq;
+    mg_configuration_set(s.width, s.height, told_dpi(&s));
+    return other;
+}
+
+/* What an app starts with is not news to it; what it becomes afterwards is (battery_news, network_news, audio_output_news; the volume, media_volume_news, it reads when it first asks). */
+static void no_news_yet(void)
+{
+    J.battery_changes = mg_battery_changes();
+    mg_battery_read(&J.battery);
+    J.battery_told = mg_time_monotonic_ns();
+    J.battery_low_said = runs_low(&J.battery);
+    J.network_changes = mg_network_changes();
+    mg_network_read(&J.network);
+    J.audio_output_changes = mg_audio_output_changes();
+    mg_audio_output_read(&J.audio_output);
+    J.media_volume_changes = mg_media_volume_changes();
+}
+
+/*
+ * waitForShell(): the app's own code is about to begin; where the shell began the app before it was ready for it (megler_app_waits), it is waited for here,
+ * and what it told meanwhile is what the app starts with. Whether the screen is another than the one the framework has read.
+ */
+N(Native_waitForShell)
+{
+    const u32 ms = mg_run_wait_for_shell();
+    no_news_yet();
+    c->ret.z = surface_first();
+    if (ms) mg_info("java: the app's own code waited %u ms for the window and what the phone is%s", (unsigned)ms, c->ret.z ? ": the screen is another than it was begun with" : "");
+}
+
 /*
  * pollInput(): what has happened since the last call, as int[1 + 6n] --
  * n, then (phase, id, x bits, y bits) for each, then each timestamp as two words. Called by the main
@@ -1116,6 +1585,7 @@ N(Native_pollInput)
     if (mg_media_volume_changes() != J.media_volume_changes) media_volume_news();
     surface_news();
     requested_activity();
+    if (g_gms_boot == BOOT_DUE) gms_boot_news();
     /* (The heap's tail, once the addresses want it: artvm/mg_artvm.c. A game's main thread draws no frames, whose meter checks it.) */
     if (mg_artvm_heap_wanted()) mg_artvm_heap_tick();
     /*
@@ -1196,7 +1666,7 @@ N(Native_getClipboard)
 N(Native_battery)
 {
     mg_battery b;
-    mg_jobj *a = mg_dvm_new_array("[I", 8);
+    mg_jobj *a = mg_dvm_new_array("[I", 14);
     mg_battery_read(&b);
     if (a) {
         i32 *v = (i32 *)a->u.arr.data;
@@ -1208,8 +1678,26 @@ N(Native_battery)
         v[5] = b.voltage_mv;
         v[6] = b.temperature;
         v[7] = b.present ? 1 : 0;
+        v[8] = b.has_current ? 1 : 0;
+        v[9] = b.current_ua;
+        v[10] = b.charge_uah;
+        v[11] = b.full_uah;
+        v[12] = b.design_uah;
+        v[13] = b.energy_mwh;
     }
     c->ret.l = a;
+}
+
+/* lookAtBattery(): an app asks what goes into the battery or what is in it. The shell is asked for it as it is now (megler_system_host.look_at_battery), once a second at the most. */
+N(Native_lookAtBattery)
+{
+    static volatile i64 last;
+    const megler_system_host *s = &J.config->system;
+    const i64 now = (i64)(mg_time_monotonic_ns() / 1000000), was = last;
+    (void)c;
+    if (!s->look_at_battery || (was && now - was < 1000)) return;
+    last = now;
+    s->look_at_battery(s->user);
 }
 
 /*
@@ -1219,6 +1707,23 @@ N(Native_battery)
  * microphone over. `g_mic` is the recording the last micStart began: the one micRead reads and micStop ends.
  */
 static volatile u32 g_mic;
+
+/* What the user lets native code's recorders hear (mg_mic_asks), as Java's: megler.Permissions.useMicrophone. */
+static int mic_use(void)
+{
+    mg_artvm_call scope;
+    mg_jvalue use;
+    use.j = 0;
+    mg_artvm_call_begin(&scope);
+    if (!mg_dvm_call_static("megler/Permissions", "useMicrophone", "()I", NULL, &use)) {
+        char why[300];
+        mg_note_once("java: whether the app may record could not be asked: %s", mg_dvm_describe_pending(why, sizeof(why)));
+        mg_dvm_clear_pending();
+        use.i = 0;
+    }
+    mg_artvm_call_end(&scope);
+    return use.i;
+}
 
 /* micStart(rate, channels): the microphone asked of the shell; true when it hears. */
 N(Native_micStart)
@@ -1239,6 +1744,14 @@ N(Native_micStop)
 {
     (void)c;
     mg_mic_stop(g_mic);
+}
+
+/* micMute(muted): the microphone hears nothing for the app, or hears again (mg_mic_mute). */
+N(Native_micMute)
+{
+    const bool muted = c->args[0].z != 0;
+    if (muted != mg_mic_muted()) mg_info("java: the app %s the microphone", muted ? "mutes" : "unmutes");
+    mg_mic_mute(muted);
 }
 
 /* audioRoute(route): where the app's sound is to go, as its AudioManager has it (megler_audio_host.route). */
@@ -1278,7 +1791,7 @@ N(Native_setMediaVolume)
     int mute = c->args[1].i;
     if (!(level >= 0)) level = 0;
     if (level > 1) level = 1;
-    c->ret.z = h->volume ? h->volume(h->user, level, mute < 0 ? -1 : mute ? 1 : 0) : false;
+    c->ret.z = h->volume ? mg_media_volume_by_app(level, mute < 0 ? -1 : mute ? 1 : 0, h->volume, h->user) : false;
 }
 
 /* micRead(short[] buffer, offset, count, blocking): samples heard, into the buffer; how many. */
@@ -1292,14 +1805,55 @@ N(Native_micRead)
     c->ret.i = mg_mic_read(g_mic, (i16 *)a->u.arr.data + off, want, blocking);
 }
 
-/* memoryLimit(), memoryInUse(): the process's limit (1 GB where the shell gives none, as sysconf has it) -- or the memory the
-   flag memory-<MB> tells of (mg_mem_told), which ActivityManager says too -- and its use, in bytes. */
+/* memoryLimit(), memoryInUse(), memoryFree(): the process's limit (1 GB where the shell gives none, as sysconf has it) -- or the
+   memory the flag memory-<MB> tells of (mg_mem_told), which ActivityManager says too --, its use, and what is free of it, for all
+   the system lets the app take (mg_mem_told_free), in bytes. */
 N(Native_memoryLimit)
 {
     u64 limit = mg_mem_told();
     c->ret.j = (i64)(limit ? limit : 1024ull * 1024 * 1024);
 }
 N(Native_memoryInUse) { c->ret.j = (i64)mg_mem_usage(); }
+N(Native_memoryFree)
+{
+    const u64 limit = mg_mem_told();
+    c->ret.j = (i64)mg_mem_told_free(limit ? limit : 1024ull * 1024 * 1024);
+}
+
+/* addressSpaceMb(): a 32-bit process's addresses in all, in megabytes, free, reserved and committed as the host walks them
+   (mg_host_address_space): some 2048 on Windows, 1024 on iOS (the system's shared cache a quarter of them); 0 in a 64-bit
+   process or where they cannot be walked. For the budgets that are addresses there (megler.WebViewFlags). */
+N(Native_addressSpaceMb)
+{
+    u32 all = 0;
+    c->ret.i = sizeof(void *) == 4 && mg_host_address_space(NULL, NULL, NULL, &all) ? (i32)all : 0;
+}
+
+/*
+ * cutsTables(): Native.java. 1 GB of addresses or less are few (iOS's 32-bit phones). On QNX mg_file_read_view reads what it is asked for into
+ * the process's own memory, for a page met in a view of a file there costs as much as eight read.
+ */
+N(Native_cutsTables)
+{
+    u32 all = 0;
+    bool cuts = sizeof(void *) == 4 && mg_host_address_space(NULL, NULL, NULL, &all) && all > 0 && all <= 1100;
+#if defined(__QNXNTO__)
+    cuts = true;
+#endif
+    c->ret.z = (cuts || mg_flag("cut-tables")) && !mg_flag("no-cut-tables");
+}
+
+/* shellPage(name): Native.java. BlackBerry 10's shell opens its library of the apps and their settings so; another's does once it says so here. The flag shell-pages: as if. */
+N(Native_shellPage)
+{
+    const char *name = text_of(c->args[0].l);
+#if defined(__QNXNTO__)
+    const bool here = true;
+#else
+    const bool here = mg_flag("shell-pages");
+#endif
+    c->ret.z = name && here && !strcmp(name, "permissions");
+}
 
 /*
  * The phone's check of its user (megler_biometric_host), for megler.Biometrics: whether it can, and its dialog, which
@@ -1353,6 +1907,7 @@ N(Native_network)
  * speechVoices(): the voices, a line each, its fields separated by tabs: id, name, language, gender (megler.h's
  * MEGLER_SPEECH_*), 1 for Windows' default voice or 0. "" when there are none, null when the shell has no speech at all.
  */
+#define SPEECH_VOICES 256       /* (BlackBerry 10's shell has eSpeak NG's hundred and forty: with 64, French was one language too many) */
 N(Native_speechVoices)
 {
     const megler_speech_host *h = &J.config->speech;
@@ -1363,10 +1918,10 @@ N(Native_speechVoices)
         c->ret.l = NULL;
         return;
     }
-    v = (megler_speech_voice *)mg_alloc(sizeof(*v) * 64);
-    n = h->voices(h->user, v, 64);
+    v = (megler_speech_voice *)mg_alloc(sizeof(*v) * SPEECH_VOICES);
+    n = h->voices(h->user, v, SPEECH_VOICES);
     if (n < 0) n = 0;
-    if (n > 64) n = 64;
+    if (n > SPEECH_VOICES) n = SPEECH_VOICES;
     text = (char *)mg_alloc((size_t)n * (sizeof(*v) + 16) + 1);
     p = text;
     for (i = 0; i < n; i++) {
@@ -1706,9 +2261,92 @@ N(Native_mediaSessionMetadata)
                 c->args[2].l ? text_of(c->args[2].l) : NULL, px, px ? w : 0, px ? h : 0);
 }
 
+/* pollNotified(): the oldest thing the user did with a notification and the app has not taken (J.notified), as a String[1], or null. */
+N(Native_pollNotified)
+{
+    char *item = NULL;
+    mg_jobj *a;
+    mg_lock_acquire(&J.lock);
+    if (J.nnotified) {
+        item = J.notified[0];
+        memmove(&J.notified[0], &J.notified[1], sizeof(char *) * (size_t)--J.nnotified);
+    }
+    mg_lock_release(&J.lock);
+    c->ret.l = NULL;
+    if (!item) return;
+    a = mg_dvm_new_array("[Ljava/lang/String;", 1);
+    if (a) a->u.oarr.v[0] = mg_dvm_new_string(item);
+    free(item);
+    c->ret.l = a;
+}
+
+/* notificationsAllowed(), notificationShow(...), notificationHide(key): megler_notification_host; megler.Notifications says what is shown. */
+N(Native_notificationsAllowed)
+{
+    const megler_notification_host *h = &J.config->notifications;
+    c->ret.z = h->allowed ? h->allowed(h->user) : true;
+}
+N(Native_notificationHide)
+{
+    const megler_notification_host *h = &J.config->notifications;
+    if (h->hide) h->hide(h->user, text_of(c->args[0].l));
+}
+/* An int[]'s w x h pixels, or NULL. */
+static const uint32_t *pixels_of(mg_jobj *a, i32 w, i32 h)
+{
+    if (!a || a->kind != MG_J_PRIM_ARRAY || a->u.arr.etype != 'I' || w <= 0 || h <= 0 || w > 4096 || h > 4096 || a->u.arr.len < (u32)(w * h)) return NULL;
+    return (const uint32_t *)a->u.arr.data;
+}
+N(Native_notificationShow)
+{
+    const megler_notification_host *h = &J.config->notifications;
+    megler_notification n;
+    char *buttons, *p;
+    if (!h->show) return;
+    memset(&n, 0, sizeof(n));
+    n.key = text_of(c->args[0].l);
+    n.title = text_of(c->args[1].l);
+    n.text = text_of(c->args[2].l);
+    n.sub = text_of(c->args[3].l);
+    n.how = c->args[5].i;
+    n.when_ms = c->args[6].j;
+    n.until_ms = c->args[7].j;
+    n.icon = pixels_of(c->args[8].l, c->args[9].i, c->args[10].i);
+    if (n.icon) n.icon_w = c->args[9].i, n.icon_h = c->args[10].i;
+    n.picture = pixels_of(c->args[11].l, c->args[12].i, c->args[13].i);
+    if (n.picture) n.picture_w = c->args[12].i, n.picture_h = c->args[13].i;
+    /* A button a line: "number<tab>kind<tab>title<tab>hint". */
+    buttons = mg_strdup(text_of(c->args[4].l));
+    for (p = buttons; p && *p && n.button_count < MEGLER_NOTIFICATION_BUTTONS;) {
+        megler_notification_button *b = &n.buttons[n.button_count];
+        char *end = strchr(p, '\n'), *kind = strchr(p, '\t'), *title = kind ? strchr(kind + 1, '\t') : NULL, *hint = title ? strchr(title + 1, '\t') : NULL;
+        if (!end || !hint || hint > end) break;
+        *end = *kind = *title = *hint = 0;
+        b->number = atoi(p);
+        b->kind = atoi(kind + 1);
+        b->title = title + 1;
+        b->hint = hint + 1;
+        n.button_count++;
+        p = end + 1;
+    }
+    h->show(h->user, &n);
+    free(buttons);
+}
+
 /* nightMode(), accentColor(): the phone's look as the shell told it (megler_set_theme). paletteTone(seed, palette, tone). */
 N(Native_nightMode) { c->ret.z = g_theme_night != 0; }
 N(Native_accentColor) { c->ret.i = g_theme_accent; }
+/* systemName(): what the phone's own system is called where the user reads of it (megler.Words.here). */
+N(Native_systemName)
+{
+#if defined(__QNX__)
+    c->ret.l = mg_dvm_new_string("BlackBerry");
+#else
+    c->ret.l = mg_dvm_new_string("Windows");
+#endif
+}
+/* radioVersion(): the phone's modem firmware, "unknown" where the shell did not say it (megler_set_radio_version). */
+N(Native_radioVersion) { c->ret.l = mg_dvm_new_string(g_radio_version[0] ? g_radio_version : "unknown"); }
 N(Native_paletteTone) { c->ret.i = (i32)megler_palette_tone((uint32_t)c->args[0].i, (int)c->args[1].i, (int)c->args[2].i); }
 
 /* share(text), openUrl(uri): to the shell (megler_system_host); said in the log either way. */
@@ -1718,12 +2356,125 @@ N(Native_share)
     mg_info("java: the app shares \"%s\"%s", text_of(c->args[0].l), s->share_text ? "" : " (nothing here to share it with)");
     if (s->share_text) s->share_text(s->user, text_of(c->args[0].l), NULL);
 }
+/*
+ * shareFiles(text, html, subject, paths): what the app shares with files in it (megler.Share has made copies of them), or its text in full
+ * (megler_system_host.share). False: the shell has no such sheet. The log has how much of what, and no text and no name.
+ */
+N(Native_shareFiles)
+{
+    const megler_system_host *s = &J.config->system;
+    const mg_jobj *paths = c->args[3].l;
+    const int n = paths ? (int)paths->u.oarr.len : 0;
+    char **files = (char **)calloc((size_t)n + 1, sizeof(char *));
+    char *kept[3] = { NULL, NULL, NULL };
+    megler_share w;
+    int i;
+    memset(&w, 0, sizeof(w));
+    for (i = 0; i < 3; i++) kept[i] = c->args[i].l ? mg_strdup(text_of(c->args[i].l)) : NULL;
+    for (i = 0; files && i < n; i++) {
+        char *host = paths->u.oarr.v[i] ? mg_fs_host_path(text_of(paths->u.oarr.v[i])) : NULL;
+        if (host) files[w.file_count++] = host;
+    }
+    w.text = kept[0];
+    w.html = kept[1];
+    w.subject = kept[2];
+    w.files = (const char *const *)files;
+    c->ret.z = s->share && s->share(s->user, &w);
+    mg_info("java: the app shares %s%d file%s%s", w.text ? "a text and " : "", w.file_count, w.file_count == 1 ? "" : "s",
+            c->ret.z ? "" : s->share ? ": there is no sheet for it" : ": nothing here shares it");
+    for (i = 0; i < w.file_count; i++) free(files[i]);
+    for (i = 0; i < 3; i++) free(kept[i]);
+    free(files);
+}
+/* What the log may say of an address: a web page's site, a page of the settings whole, and of any other its scheme alone -- what follows may be a code to sign in by, a
+   letter, a number. */
+static const char *address_said(const char *uri, char *out, size_t size)
+{
+    const char *colon = strchr(uri, ':');
+    size_t n = colon ? (size_t)(colon - uri) + 1 : 0;
+    if (!strncmp(uri, "ms-settings", 11) || !strncmp(uri, "megler:", 7)) n = strlen(uri);
+    else if (!strncmp(uri, "http://", 7) || !strncmp(uri, "https://", 8)) n += 2 + strcspn(uri + n + 2, "/?#");
+    if (n >= size) n = size - 1;
+    memcpy(out, uri, n);
+    out[n] = 0;
+    return out;
+}
 N(Native_openUrl)
 {
     const megler_system_host *s = &J.config->system;
-    mg_info("java: the app opens %s%s", text_of(c->args[0].l), s->open_url ? "" : " (nothing here to open it)");
+    char said[200];
+    mg_info("java: the app opens %s%s", address_said(text_of(c->args[0].l), said, sizeof(said)), s->open_url ? "" : " (nothing here to open it)");
     if (s->open_url) s->open_url(s->user, text_of(c->args[0].l));
 }
+
+/* canOpen(uri): whether the phone has an app for a link of that scheme (megler_system_host.can_open, megler.WindowsApps). */
+N(Native_canOpen)
+{
+    const megler_system_host *s = &J.config->system;
+    char said[200];
+    c->ret.z = !s->can_open || s->can_open(s->user, text_of(c->args[0].l));
+    if (!c->ret.z) mg_info("java: the phone has no app for %s", address_said(text_of(c->args[0].l), said, sizeof(said)));
+}
+
+/* addEvent(title, place, notes, rule, begin, end, day): the phone's own page for a new event of its calendar (megler_system_host.add_event, megler.WindowsApps). */
+N(Native_addEvent)
+{
+    const megler_system_host *s = &J.config->system;
+    megler_event e = { 0 };
+    char *kept[4];
+    int i;
+    c->ret.z = s->add_event != NULL;
+    if (!s->add_event) return;
+    for (i = 0; i < 4; i++) kept[i] = c->args[i].l ? mg_strdup(text_of(c->args[i].l)) : NULL;
+    e.title = kept[0];
+    e.place = kept[1];
+    e.notes = kept[2];
+    e.rule = kept[3];
+    e.begin = c->args[4].j;
+    e.end = c->args[5].j;
+    e.all_day = c->args[6].z;
+    c->ret.z = s->add_event(s->user, &e);
+    mg_info("java: an event for the phone's calendar%s", c->ret.z ? "" : ": it has no page for one");
+    for (i = 0; i < 4; i++) free(kept[i]);
+}
+
+/* openFile(path): a file of the app's for the phone's own app of its kind (megler_system_host.open_file, megler.OpenFile); true where the shell has it. Of null:
+   whether there is such a way here. */
+N(Native_openFile)
+{
+    const megler_system_host *s = &J.config->system;
+    char *host;
+    c->ret.z = s->open_file != NULL;
+    if (!s->open_file || !c->args[0].l) return;
+    host = mg_fs_host_path(text_of(c->args[0].l));
+    c->ret.z = host && s->open_file(s->user, host);
+    mg_info("java: the app opens a file with the phone's own app of its kind%s", c->ret.z ? "" : ": the shell could not get at it");
+    free(host);
+}
+
+/* wallpaper(path, which): the phone's background or its lock screen's picture (megler_system_host.set_wallpaper, megler.Wallpaper); which of them were set, of null
+   which may be. */
+N(Native_wallpaper)
+{
+    const megler_system_host *s = &J.config->system;
+    char *host = c->args[0].l ? mg_fs_host_path(text_of(c->args[0].l)) : NULL;
+    c->ret.i = s->set_wallpaper && (host || !c->args[0].l) ? s->set_wallpaper(s->user, host, c->args[1].i) : 0;
+    free(host);
+}
+
+/* saveTone(path, name): a sound of the app's files for the phone's own page that keeps one among its tones (megler_system_host.save_tone, megler.Tones): what came of it,
+   once the user is back; of null, whether there is such a page. */
+N(Native_saveTone)
+{
+    const megler_system_host *s = &J.config->system;
+    char *host = c->args[0].l ? mg_fs_host_path(text_of(c->args[0].l)) : NULL, *name = c->args[1].l ? mg_strdup(text_of(c->args[1].l)) : NULL;
+    c->ret.i = s->save_tone && (host || !c->args[0].l) ? s->save_tone(s->user, host, name) : MEGLER_TONE_NONE;
+    free(host);
+    free(name);
+}
+
+/* webTabs(): whether a browser's Custom Tab is to be a screen of the app's own (megler_system_host.web_tabs, megler.BrowserTab). */
+N(Native_webTabs) { c->ret.z = J.config->system.web_tabs; }
 
 /* installApk(path, name): an APK or a bundle of APKs the app wants installed, by its path in the app's files; true when the shell took it. */
 N(Native_installApk)
@@ -1751,6 +2502,27 @@ N(Native_installFolder)
     free(host);
 }
 
+/*
+ * nativeVibrate(ms, strength): the phone's vibration on for so long, 0: off, below 0 only whether there is one, as strongly as 1 to 255 say, -1 as it does by itself
+ * (megler_system_host.vibrate_at, or vibrate where its strength is not to be set). nativeStrengths(): whether it is.
+ */
+N(Vibration_nativeVibrate)
+{
+    const megler_system_host *s = &J.config->system;
+    if (mg_flag("no-vibration")) c->ret.i = 0;
+    else if (s->vibrate_at) c->ret.i = s->vibrate_at(s->user, c->args[0].i, c->args[1].i);
+    else c->ret.i = s->vibrate ? s->vibrate(s->user, c->args[0].i) : 0;
+}
+
+N(Vibration_nativeStrengths) { c->ret.z = J.config->system.vibrate_at != NULL; }
+
+/* nativePointer(shape): the mouse pointer over the app's window looks so now (megler_system_host.pointer). */
+N(ViewRoot_nativePointer)
+{
+    const megler_system_host *s = &J.config->system;
+    if (s->pointer) s->pointer(s->user, c->args[0].i);
+}
+
 /* launchApp(package, activity): another app the phone has, started; true when the shell started it. */
 N(Native_launchApp)
 {
@@ -1770,15 +2542,20 @@ N(Native_requestedActivity)
 {
     char name[200];
     c->ret.l = NULL;
-    if (!g_activity_requested || mg_atomic_cas(&g_activity_requested, 1, 0) != 1) return;
-    mg_lock_acquire(&g_requested_lock);
-    mg_strlcpy(name, g_requested_activity, sizeof(name));
-    mg_lock_release(&g_requested_lock);
+    if (!mg_java_request_take(name, sizeof(name))) return;
     c->ret.l = mg_dvm_new_string(name);
 }
 
 /* restartAsked(activity): the app's own process ends with activities still to come (megler.Restarts): megler_restart_asked. */
 N(Native_restartAsked) { mg_run_restart_asked(c->args[0].l ? text_of(c->args[0].l) : NULL); }
+
+/* howItEnded(): how the app ended when it last ran, MEGLER_ENDED_* (megler.KeptTask). meglerIs(): which Megler this is. */
+N(Native_howItEnded) { c->ret.i = mg_run_config()->ended_unseen; }
+/* keepsTasks(): whether the shell says such a thing at all; the flag no-kept-task: nothing is kept. */
+N(Native_keepsTasks) { c->ret.z = mg_run_config()->ended_unseen != MEGLER_ENDED_NOT_SAID && !mg_flag("no-kept-task"); }
+/* comesBack(on): the app is brought back on the page it was on; a fault from here on until `false` has it started again, from its first page. */
+N(Native_comesBack) { mg_run_comes_back(c->args[0].z != 0); }
+N(Native_meglerIs) { c->ret.l = mg_dvm_new_string(mg_run_config()->package_version ? mg_run_config()->package_version : megler_version()); }
 
 /* killing(): Process.killProcess of the app's own process, which halts next: no exit handlers of its native code run. */
 N(Native_killing) { (void)c; mg_atomic_xchg(&mg_guest_exit_now, 1); }
@@ -1903,7 +2680,7 @@ static const char *extension_of(const char *name)
  */
 N(Native_pick)
 {
-    static const char *const kinds[] = { "files", "a photo", "a video", "a folder" };
+    static const char *const kinds[] = { "files", "a photo", "a video", "a folder", "a place to save to" };
     const megler_system_host *s = &J.config->system;
     megler_pick_request r;
     char *host, *types, more[64] = "";
@@ -1911,7 +2688,7 @@ N(Native_pick)
     bool ok = false;
     memset(&r, 0, sizeof(r));
     r.id = (unsigned)c->args[0].i;
-    r.kind = c->args[1].i >= MEGLER_PICK_FILES && c->args[1].i <= MEGLER_PICK_FOLDER ? c->args[1].i : MEGLER_PICK_FILES;
+    r.kind = c->args[1].i >= MEGLER_PICK_FILES && c->args[1].i <= MEGLER_PICK_SAVE ? c->args[1].i : MEGLER_PICK_FILES;
     r.types = c->args[2].l ? text_of(c->args[2].l) : "";
     r.multiple = c->args[3].i != 0;
     r.max = c->args[4].i > 0 ? c->args[4].i : 0;
@@ -1920,9 +2697,9 @@ N(Native_pick)
     r.duration_s = c->args[6].i > 0 ? c->args[6].i : 0;
     r.quality = c->args[7].i >= 0 && c->args[7].i <= 1 ? c->args[7].i : -1;
     r.start = c->args[8].i >= MEGLER_PICK_START_DOCUMENTS && c->args[8].i <= MEGLER_PICK_START_MUSIC ? c->args[8].i : MEGLER_PICK_START_DOCUMENTS;
-    r.initial = r.kind == MEGLER_PICK_FOLDER && c->args[9].l ? text_of(c->args[9].l) : "";
-    if (r.kind == MEGLER_PICK_FOLDER) {
-        /* (its answer is a path, which mg_java_picked takes from the shell for this request alone) */
+    r.initial = (r.kind == MEGLER_PICK_FOLDER || r.kind == MEGLER_PICK_SAVE) && c->args[9].l ? text_of(c->args[9].l) : "";
+    if (r.kind == MEGLER_PICK_FOLDER || r.kind == MEGLER_PICK_SAVE) {
+        /* (its answer is a path, or may be, which mg_java_picked takes from the shell for such a request alone) */
         mg_lock_acquire(&J.lock);
         J.folder_picks[J.nfolder_picks++ % MAX_PICKED] = r.id;
         mg_lock_release(&J.lock);
@@ -1935,6 +2712,9 @@ N(Native_pick)
     if (r.kind == MEGLER_PICK_FOLDER) {
         mg_info("java: the app asks for the phone's picker (request %u): a folder%s%s", r.id, r.initial[0] ? ", opening in one it names" : "",
                 ok ? "" : s->pick ? ": the shell will not show one" : ": nothing here picks folders");
+    } else if (r.kind == MEGLER_PICK_SAVE) {
+        mg_info("java: the app asks for the phone's picker (request %u): a place to save a file of %s%s", r.id, types,
+                ok ? "" : s->pick ? ": the shell will not show one" : ": nothing here picks one");
     } else if (r.kind == MEGLER_PICK_FILES) {
         if (r.multiple && r.max) snprintf(more, sizeof(more), ", at most %d", r.max);
         mg_info("java: the app asks for the phone's picker (request %u): %s of %s%s%s", r.id, r.multiple ? "several files" : "a file", types, more,
@@ -1981,6 +2761,56 @@ N(Native_pickAnswer)
     c->ret.l = a;
 }
 
+/*
+ * A file of the apps folder, whole (freed by who asks; NULL where there is none): the one read before, where it is still the same by its number,
+ * size and time. The phone's apps, their descriptions and the settings Megler's apps share are asked for over and over -- 90 times in Play
+ * Store's first 20 s --, each an open, a read and a close: 26 ms on a BlackBerry whose threads stand in line for files. One
+ * written less than two seconds before it is read is not kept: its time, whole seconds there, may not tell it from the next.
+ */
+#define APPS_KEPT 64
+#define APPS_KEPT_SIZE 65536
+static struct { char *path; mg_stat st; u8 *bytes; } g_apps_kept[APPS_KEPT];
+static u32 g_apps_kept_next;
+static mg_lock g_apps_kept_lock = MG_LOCK_INIT;
+
+u8 *mg_java_apps_read(const char *path, size_t *size)
+{
+    mg_stat st;
+    u8 *bytes = NULL;
+    u32 i;
+    if (!mg_path_stat(path, &st, NULL) || st.is_dir) return NULL;
+    mg_lock_acquire(&g_apps_kept_lock);
+    for (i = 0; i < APPS_KEPT; i++)
+        if (g_apps_kept[i].path && !strcmp(g_apps_kept[i].path, path)) break;
+    if (i < APPS_KEPT && g_apps_kept[i].st.id == st.id && g_apps_kept[i].st.size == st.size && g_apps_kept[i].st.mtime_ns == st.mtime_ns &&
+        (bytes = (u8 *)malloc((size_t)st.size + 1)) != NULL) {
+        memcpy(bytes, g_apps_kept[i].bytes, (size_t)st.size);
+        *size = (size_t)st.size;
+    }
+    mg_lock_release(&g_apps_kept_lock);
+    if (bytes) return bytes;
+    bytes = mg_file_read_all(path, size);
+    if (bytes && *size == st.size && st.size <= APPS_KEPT_SIZE && (i64)mg_time_realtime_ns() - st.mtime_ns > 2000000000ll) {
+        u8 *kept = (u8 *)malloc(*size + 1);
+        if (kept) {
+            memcpy(kept, bytes, *size);
+            mg_lock_acquire(&g_apps_kept_lock);
+            for (i = 0; i < APPS_KEPT; i++)
+                if (g_apps_kept[i].path && !strcmp(g_apps_kept[i].path, path)) break;
+            if (i == APPS_KEPT) i = g_apps_kept_next++ % APPS_KEPT;
+            if (!g_apps_kept[i].path || strcmp(g_apps_kept[i].path, path)) {
+                free(g_apps_kept[i].path);
+                g_apps_kept[i].path = mg_strdup(path);
+            }
+            free(g_apps_kept[i].bytes);
+            g_apps_kept[i].bytes = kept;
+            g_apps_kept[i].st = st;
+            mg_lock_release(&g_apps_kept_lock);
+        }
+    }
+    return bytes;
+}
+
 /* appsList(): apps.txt of the apps the phone has (megler_run_config.apps_dir), or null when there is none. */
 N(Native_appsList)
 {
@@ -1989,7 +2819,7 @@ N(Native_appsList)
     c->ret.l = NULL;
     if (!J.config->apps_dir) return;
     path = mg_sprintf("%s/apps.txt", J.config->apps_dir);
-    text = (char *)mg_file_read_all(path, &size);
+    text = (char *)mg_java_apps_read(path, &size);
     free(path);
     if (!text) return;
     text = (char *)realloc(text, size + 1);
@@ -2013,7 +2843,7 @@ static bool apps_package_ok(const char *package)
 static mg_jobj *apps_file(char *path)
 {
     size_t size = 0;
-    u8 *bytes = mg_file_read_all(path, &size);
+    u8 *bytes = mg_java_apps_read(path, &size);
     mg_jobj *o = bytes ? bytes_of(bytes, size) : NULL;
     free(bytes);
     free(path);
@@ -2025,6 +2855,24 @@ N(Native_appIcon)
 {
     const char *package = text_of(c->args[0].l);
     c->ret.l = apps_package_ok(package) ? apps_file(mg_sprintf("%s/%s.png", J.config->apps_dir, package)) : NULL;
+}
+
+/* apkText(apk, id), apkIcon(apk, id): a text resource and an icon of an APK on disk, by its path as the app sees it (mg_apk.h). */
+N(Native_apkText)
+{
+    char *host = mg_fs_host_path(text_of(c->args[0].l)), *text = host ? mg_apk_text(host, (u32)c->args[1].i) : NULL;
+    c->ret.l = text ? mg_dvm_new_string(text) : NULL;
+    free(text);
+    free(host);
+}
+N(Native_apkIcon)
+{
+    char *host = mg_fs_host_path(text_of(c->args[0].l));
+    size_t size = 0;
+    u8 *png = host ? mg_apk_icon_picture(host, (u32)c->args[1].i, &size) : NULL;
+    c->ret.l = png ? bytes_of(png, size) : NULL;
+    free(png);
+    free(host);
 }
 
 /* appActivities(package): that app's activities as the shell described them (megler_apk_describe_activities), the bytes of
@@ -2276,6 +3124,76 @@ N(Native_memfdCreate)
 }
 
 /*
+ * inotify(int what, int fd, String path, int arg): the guest's inotify, for android.os.FileObserver, which reads the events
+ * itself: 0 makes one, 1 watches a path for the events in arg, 2 ends the watch arg. What the call gave, or -errno.
+ */
+N(Native_inotify)
+{
+    typedef int (*make_fn)(int);
+    typedef int (*add_fn)(int, const char *, u32);
+    typedef int (*rm_fn)(int, int);
+    static const char *const NAMES[3] = { "inotify_init1", "inotify_add_watch", "inotify_rm_watch" };
+    const int what = c->args[0].i;
+    void *f = what >= 0 && what < 3 ? mg_bionic_find(NAMES[what]) : NULL;
+    int r, *err = mg_errno_ptr();
+    if (!f || (what == 1 && !c->args[2].l)) {
+        c->ret.i = -22;    /* EINVAL */
+        return;
+    }
+    *err = 0;
+    r = what == 0 ? ((make_fn)f)(0) : what == 1 ? ((add_fn)f)(c->args[1].i, text_of(c->args[2].l), (u32)c->args[3].i) : ((rm_fn)f)(c->args[1].i, c->args[3].i);
+    c->ret.i = r >= 0 ? r : -(*err ? *err : 22);
+}
+/*
+ * dnsSend(byte[] query, int flags), dnsQuery(String domain, int class, int type, int flags) and dnsResult(int fd, int[] rcode): android_res_nsend, _nquery and
+ * _nresult (mg_netdb.c), for android.net.DnsResolver. A descriptor, or -errno; then the answer as a DNS server writes it, waited for, or null with rcode[0]
+ * the -errno.
+ */
+N(Native_dnsSend)
+{
+    typedef int (*send_fn)(u64, const u8 *, size_t, u32);
+    const send_fn send = (send_fn)mg_bionic_find("android_res_nsend");
+    const mg_jobj *q = c->args[0].l;
+    c->ret.i = !send ? -38 /* ENOSYS */ : !q ? -14 : send(0, (const u8 *)q->u.arr.data, q->u.arr.len, (u32)c->args[1].i);
+}
+N(Native_dnsQuery)
+{
+    typedef int (*query_fn)(u64, const char *, int, int, u32);
+    const query_fn query = (query_fn)mg_bionic_find("android_res_nquery");
+    c->ret.i = !query ? -38 : !c->args[0].l ? -14 : query(0, text_of(c->args[0].l), c->args[1].i, c->args[2].i, (u32)c->args[3].i);
+}
+N(Native_dnsResult)
+{
+    typedef int (*result_fn)(int, int *, u8 *, size_t);
+    const result_fn result = (result_fn)mg_bionic_find("android_res_nresult");
+    enum { MOST = 8192 };
+    u8 *b = (u8 *)mg_alloc(MOST);
+    int rcode = 0, n = result ? result(c->args[0].i, &rcode, b, MOST) : -38;
+    mg_jobj *said = c->args[1].l;
+    if (said && said->u.arr.len) ((i32 *)said->u.arr.data)[0] = n < 0 ? n : rcode;
+    c->ret.l = n < 0 ? NULL : bytes_of(b, (size_t)n);
+    free(b);
+}
+/*
+ * socketSend(int fd, byte[] b, int offset, int count, int[] descriptors) and socketReceive(int fd, byte[] b, int offset, int count, int[] came): LocalSocket's
+ * streams, which send descriptors with their bytes and take them (mg_net.h). How many bytes, or -errno; came[0] is how many descriptors came, whose numbers
+ * follow it.
+ */
+static u8 *bytes_at(const mg_jobj *b, i32 off, i32 n) { return b && off >= 0 && n >= 0 && (u32)off + (u32)n <= b->u.arr.len ? (u8 *)b->u.arr.data + off : NULL; }
+N(Native_socketSend)
+{
+    const mg_jobj *fds = c->args[4].l;
+    const u8 *at = bytes_at(c->args[1].l, c->args[2].i, c->args[3].i);
+    c->ret.i = !at ? -14 /* EFAULT */ : mg_net_send_fds(c->args[0].i, at, (u32)c->args[3].i, fds ? (const int *)fds->u.arr.data : NULL, fds ? (int)fds->u.arr.len : 0);
+}
+N(Native_socketReceive)
+{
+    mg_jobj *came = c->args[4].l;
+    u8 *at = bytes_at(c->args[1].l, c->args[2].i, c->args[3].i);
+    c->ret.i = !at || !came || came->u.arr.len < 2 ? -14 : mg_net_recv_fds(c->args[0].i, at, (u32)c->args[3].i, (int *)came->u.arr.data + 1, (int)came->u.arr.len - 1, (int *)came->u.arr.data);
+}
+
+/*
  * exit(): the framework calls it when the last activity is gone. The main
  * loop is told to end, and megler.AppRunner.run returns to main_thread below.
  */
@@ -2293,8 +3211,12 @@ N(Native_thrownInService)
     const i64 *v;
     i32 n, i;
     if (mg_artvm_routed()) {
-        /* Under ART: the outermost frame of an app's or a service's code in ART's backtrace (MeglerThrowableLoader). */
-        c->ret.i = e ? mg_dvm_art_scope_of_loader(mg_artvm_throwable_loader(e)) : 0;
+        /* Under ART: the outermost frame of an app's or a service's code in ART's backtrace (MeglerThrowableLoader); with none, whose code started the thread, where that is one of the app's own
+           processes. (Their number is the class scope's above 30000: megler.Processes. Chromium's child process tells its browser what its start failed of, in words, and then
+           throws it: it was taken for the browser's own, 0.1.0.1040.) */
+        mg_jobj *const loader = e ? mg_artvm_throwable_loader(e) : NULL;
+        const int pid = loader ? 0 : mg_bionic_process_pid(mg_gthread_self()->java_home);
+        c->ret.i = loader ? mg_dvm_art_scope_of_loader(loader) : pid > 30000 ? pid - 30000 : 0;
         return;
     }
     c->ret.i = mg_dvm_self()->owner_scope;
@@ -2313,26 +3235,37 @@ N(Native_thrownInService)
 
 /* threadNice(int): Process.setThreadPriority for the calling thread (mg_gthread_set_nice). */
 N(Native_threadNice) { mg_gthread_set_nice(mg_gthread_self(), c->args[0].i); }
+/* dyingOver(ends): the app's handler of uncaught exceptions has gone back into the main loop (false), or is not waited for any longer: the app ends (AppRunner.uncaughtOnMain). */
+N(Native_dyingOver)
+{
+    if (!c->args[0].z) {
+        mg_run_dying(NULL);
+        return;
+    }
+    J.end_status = -1;
+    mg_strlcpy(J.end_reason, J.dying, sizeof(J.end_reason));
+    mg_atomic_xchg(&J.ended, 1);
+    mg_run_set_error("%s", J.dying);
+    mg_run_ended(-1, J.dying);
+}
 /*
- * threadNiceOf(Thread, int) and threadNiceGet(Thread): Process.setThreadPriority(tid, priority) and getThreadPriority(tid) for
- * another thread of the app's (android.os.Process finds the Thread by its id). Facebook's threads raise its UI thread so
- * (-14), and its UI thread puts a helper of its own in the background and back (19, -2), dozens of times a minute: none of
- * it was done, and the UI thread stayed at the 0 it had put itself back to.
+ * threadId: Process.myTid, gettid's (mg_gthread_told_tid). threadNiceOf(int, int) and threadNiceGet(int): Process.setThreadPriority(tid, priority) and
+ * getThreadPriority(tid) for a thread of the app's by that id, whoever asks: Facebook's threads raise its UI thread so. False, and 0, for an id of no
+ * thread's.
  */
-N(Native_threadNiceOf) { c->ret.z = mg_gthread_set_nice_of_host(mg_dvm_host_of_peer(c->args[0].l), c->args[1].i); }
-N(Native_threadNiceGet) { c->ret.i = mg_gthread_nice_of_host(mg_dvm_host_of_peer(c->args[0].l), 0); }
+N(Native_threadId) { c->ret.i = mg_gthread_told_tid(mg_gthread_self()); }
+N(Native_threadNiceOf) { c->ret.z = mg_gthread_set_nice_of_tid(c->args[0].i, c->args[1].i); }
+N(Native_threadNiceGet) { c->ret.i = mg_gthread_nice_of_tid(c->args[0].i, 0); }
 
 static void back_wake(void);
 
 N(Native_exit)
 {
-    mg_jvalue looper;
     (void)c;
     mg_atomic_xchg(&J.exited, 1);
     /* A Back being waited for (java_back) hears of the end: an app that finishes itself a moment after its Back. */
     back_wake();
-    looper.j = 0;
-    if (mg_dvm_call_static("android/os/Looper", "getMainLooper", "()Landroid/os/Looper;", NULL, &looper) && looper.l) mg_dvm_call_virtual(looper.l, "quit", "()V", NULL, NULL);
+    mg_dvm_call_static("android/os/Looper", "meglerMainOver", "()V", NULL, NULL);
 }
 
 /*
@@ -2354,6 +3287,8 @@ static struct {
     u32 left;                          /* the Back that was being waited for when the app went to the back */
     bool waiting;
     u64 late_ns;                       /* when the app went to the back with no Back waiting; 0: not since the last Back or touch */
+    int unanswered;                    /* Backs one after another that the main thread did not answer in time */
+    bool stood;                        /* where every thread stood was said for them, once a run */
 } B;
 
 static void back_init(void)
@@ -2387,19 +3322,23 @@ N(Native_backDone)
     mg_lock_release(&B.lock);
 }
 
-/* Native.toBack(): the app went to the back (AppRunner.moveTaskToBack). */
+/* Native.toBack(): the app went to the back (AppRunner.moveTaskToBack). Where the shell can put its window behind (megler_system_host.to_back) it does. */
 N(Native_toBack)
 {
+    const megler_system_host *s = &J.config->system;
     bool late;
     (void)c;
     back_init();
     mg_lock_acquire(&B.lock);
     late = !B.waiting;
-    if (late) B.late_ns = mg_time_monotonic_ns();
-    else B.left = B.sent;
+    if (!late) B.left = B.sent;
+    else if (!s->to_back) B.late_ns = mg_time_monotonic_ns();
     mg_cond_broadcast(&B.cond);
     mg_lock_release(&B.lock);
-    if (late) mg_info("java: the app went to the back with no Back waiting: the next Back within five seconds is the system's");
+    if (late && s->to_back) {
+        mg_info("java: the app went to the back by itself: the shell puts its window behind");
+        s->to_back(s->user);
+    } else if (late) mg_info("java: the app went to the back with no Back waiting: the next Back within five seconds is the system's");
 }
 
 N(Native_requestGamepad) {
@@ -2414,6 +3353,12 @@ static const mg_jhle k_native[] = {
     { "megler/Native", "log", NULL, Native_log },
     { "megler/Native", "thrownInService", NULL, Native_thrownInService },
     { "megler/Native", "memfdCreate", NULL, Native_memfdCreate },
+    { "megler/Native", "inotify", NULL, Native_inotify },
+    { "megler/Native", "dnsSend", NULL, Native_dnsSend },
+    { "megler/Native", "dnsQuery", NULL, Native_dnsQuery },
+    { "megler/Native", "dnsResult", NULL, Native_dnsResult },
+    { "megler/Native", "socketSend", NULL, Native_socketSend },
+    { "megler/Native", "socketReceive", NULL, Native_socketReceive },
     { "megler/Native", "readAsset", NULL, Native_readAsset },
     { "megler/Native", "listAssets", NULL, Native_listAssets },
     { "megler/Native", "assetFd", NULL, Native_assetFd },
@@ -2422,6 +3367,7 @@ static const mg_jhle k_native[] = {
     { "megler/Native", "readApkFile", NULL, Native_readApkFile },
     { "megler/Native", "mapApkFile", NULL, Native_mapApkFile },
     { "megler/Native", "readApkResourceTable", NULL, Native_readApkResourceTable },
+    { "megler/Native", "viewApkResourceTable", NULL, Native_viewApkResourceTable },
     { "megler/Native", "addApk", NULL, Native_addApk },
     { "megler/Native", "listApkFiles", NULL, Native_listApkFiles },
     { "megler/Native", "apkFileFd", NULL, Native_apkFileFd },
@@ -2434,12 +3380,21 @@ static const mg_jhle k_native[] = {
     { "megler/Native", "setAppClassLoader", NULL, Native_setAppClassLoader },
     { "megler/Native", "nativeLooperPrepare", NULL, Native_looperPrepare },
     { "megler/Native", "nativeLooperPoll", NULL, Native_looperPoll },
+    { "megler/Native", "mainLoopWaits", NULL, Native_mainLoopWaits },
+    { "android/os/MessageQueue", "nativeInit", NULL, Queue_init },
+    { "android/os/MessageQueue", "nativeDestroy", NULL, Queue_destroy },
+    { "android/os/MessageQueue", "nativePollOnce", NULL, Queue_pollOnce },
+    { "android/os/MessageQueue", "nativeWake", NULL, Queue_wake },
+    { "android/os/MessageQueue", "nativeIsPolling", NULL, Queue_isPolling },
+    { "android/os/MessageQueue", "nativeSetFileDescriptorEvents", "(JII)V", Queue_watch },
+    { "android/os/MessageQueue", "nativeNextEvent", "(J)J", Queue_event },
     { "megler/Native", "dataDir", NULL, Native_dataDir },
     { "megler/Native", "systemProperty", NULL, Native_systemProperty },
     { "megler/Native", "setSystemProperty", NULL, Native_setSystemProperty },
     { "megler/Native", "externalDir", NULL, Native_externalDir },
     { "megler/Native", "battery", NULL, Native_battery },
     { "megler/Native", "batteryTechnology", NULL, Native_batteryTechnology },
+    { "megler/Native", "lookAtBattery", NULL, Native_lookAtBattery },
     { "megler/Native", "audioOutput", NULL, Native_audioOutput },
     { "megler/Native", "audioOutputName", NULL, Native_audioOutputName },
     { "megler/Native", "cellular", NULL, Native_cellular },
@@ -2447,8 +3402,13 @@ static const mg_jhle k_native[] = {
     { "megler/Native", "micStart", NULL, Native_micStart },
     { "megler/Native", "micStop", NULL, Native_micStop },
     { "megler/Native", "micRead", NULL, Native_micRead },
+    { "megler/Native", "micMute", NULL, Native_micMute },
     { "megler/Native", "memoryLimit", NULL, Native_memoryLimit },
     { "megler/Native", "memoryInUse", NULL, Native_memoryInUse },
+    { "megler/Native", "memoryFree", NULL, Native_memoryFree },
+    { "megler/Native", "addressSpaceMb", NULL, Native_addressSpaceMb },
+    { "megler/Native", "cutsTables", NULL, Native_cutsTables },
+    { "megler/Native", "shellPage", NULL, Native_shellPage },
     { "megler/Native", "biometricAvailable", NULL, Native_biometricAvailable },
     { "megler/Native", "biometricVerify", NULL, Native_biometricVerify },
     { "megler/Native", "biometricCancel", NULL, Native_biometricCancel },
@@ -2461,6 +3421,9 @@ static const mg_jhle k_native[] = {
     { "megler/Native", "packageName", NULL, Native_packageName },
     { "megler/Native", "setProcessName", NULL, Native_setProcessName },
     { "megler/Native", "processScope", NULL, Native_processScope },
+    { "megler/Native", "shareCode", NULL, Native_shareCode },
+    { "megler/Native", "mayLeave", NULL, Native_mayLeave },
+    { "megler/Native", "leaveWait", NULL, Native_leaveWait },
     { "megler/Native", "processEnded", NULL, Native_processEnded },
     { "megler/Native", "fdProcess", NULL, Native_fdProcess },
     { "megler/Native", "platformApp", NULL, Native_platformApp },
@@ -2468,6 +3431,7 @@ static const mg_jhle k_native[] = {
     { "megler/Native", "adbClearKeys", NULL, Native_adbClearKeys },
     { "megler/Native", "gmsPackage", NULL, Native_gmsPackage },
     { "megler/Native", "screenWidth", NULL, Native_screenWidth },
+    { "megler/Native", "waitForShell", NULL, Native_waitForShell },
     { "megler/Native", "screenHeight", NULL, Native_screenHeight },
     { "megler/Native", "density", NULL, Native_density },
     { "megler/Native", "screenDpi", NULL, Native_screenDpi },
@@ -2479,6 +3443,10 @@ static const mg_jhle k_native[] = {
     { "megler/Native", "gamepadAxes", NULL, Native_gamepadAxes },
     { "megler/Native", "pollText", NULL, Native_pollText },
     { "megler/Native", "pollPhone", NULL, Native_pollPhone },
+    { "megler/Native", "pollNotified", NULL, Native_pollNotified },
+    { "megler/Native", "notificationsAllowed", NULL, Native_notificationsAllowed },
+    { "megler/Native", "notificationShow", NULL, Native_notificationShow },
+    { "megler/Native", "notificationHide", NULL, Native_notificationHide },
     { "megler/Native", "showKeyboard", NULL, Native_showKeyboard },
     { "megler/Native", "showKeyboardAgain", NULL, Native_showKeyboardAgain },
     { "megler/Native", "systemBars", NULL, Native_systemBars },
@@ -2491,6 +3459,10 @@ static const mg_jhle k_native[] = {
     { "megler/Native", "launchApp", NULL, Native_launchApp },
     { "megler/Native", "requestedActivity", NULL, Native_requestedActivity },
     { "megler/Native", "restartAsked", NULL, Native_restartAsked },
+    { "megler/Native", "howItEnded", NULL, Native_howItEnded },
+    { "megler/Native", "keepsTasks", NULL, Native_keepsTasks },
+    { "megler/Native", "comesBack", NULL, Native_comesBack },
+    { "megler/Native", "meglerIs", NULL, Native_meglerIs },
     { "megler/Native", "killing", NULL, Native_killing },
     { "megler/Native", "uninstallApp", NULL, Native_uninstallApp },
     { "megler/Native", "backgroundApp", NULL, Native_backgroundApp },
@@ -2514,6 +3486,8 @@ static const mg_jhle k_native[] = {
     { "megler/Native", "appsList", NULL, Native_appsList },
     { "megler/Native", "appIcon", NULL, Native_appIcon },
     { "megler/Native", "appActivities", NULL, Native_appActivities },
+    { "megler/Native", "apkText", NULL, Native_apkText },
+    { "megler/Native", "apkIcon", NULL, Native_apkIcon },
     { "megler/Native", "appServices", NULL, Native_appServices },
     { "megler/Native", "askClearDataOf", NULL, Native_askClearDataOf },
     { "megler/Native", "askClearCacheOf", NULL, Native_askClearCacheOf },
@@ -2527,21 +3501,39 @@ static const mg_jhle k_native[] = {
     { "megler/Native", "setClipboard", NULL, Native_setClipboard },
     { "megler/Native", "getClipboard", NULL, Native_getClipboard },
     { "megler/Native", "share", NULL, Native_share },
+    { "megler/Native", "shareFiles", NULL, Native_shareFiles },
     { "megler/Native", "setOrientation", NULL, Native_setOrientation },
     { "megler/Native", "insets", NULL, Native_insets },
     { "megler/Native", "nightMode", NULL, Native_nightMode },
     { "megler/Native", "accentColor", NULL, Native_accentColor },
+    { "megler/Native", "systemName", NULL, Native_systemName },
+    { "megler/Native", "radioVersion", NULL, Native_radioVersion },
     { "megler/Native", "paletteTone", NULL, Native_paletteTone },
     { "megler/Native", "dnsServers", NULL, Native_dnsServers },
-    { "megler/Native", "vibrate", NULL, Native_nothing },
+    { "megler/Native", "traffic", NULL, Native_traffic },
+    { "megler/Native", "sharedMemory", NULL, Native_sharedMemory },
+    { "megler/Native", "sharedMemorySize", NULL, Native_sharedMemorySize },
+    { "megler/Native", "sharedMemoryProtect", NULL, Native_sharedMemoryProtect },
+    { "megler/Vibration", "nativeVibrate", "(II)I", Vibration_nativeVibrate },
+    { "megler/Vibration", "nativeStrengths", "()Z", Vibration_nativeStrengths },
+    { "megler/ViewRoot", "nativePointer", "(I)V", ViewRoot_nativePointer },
     { "megler/Native", "openUrl", NULL, Native_openUrl },
+    { "megler/Native", "canOpen", NULL, Native_canOpen },
+    { "megler/Native", "addEvent", NULL, Native_addEvent },
+    { "megler/Native", "openFile", NULL, Native_openFile },
+    { "megler/Native", "wallpaper", NULL, Native_wallpaper },
+    { "megler/Native", "saveTone", NULL, Native_saveTone },
+    { "megler/Native", "webTabs", NULL, Native_webTabs },
     { "megler/Native", "exit", NULL, Native_exit },
     { "megler/Native", "backDone", NULL, Native_backDone },
     { "megler/Native", "toBack", NULL, Native_toBack },
     { "megler/Native", "threadNice", NULL, Native_threadNice },
+    { "megler/Native", "dyingOver", NULL, Native_dyingOver },
+    { "megler/Native", "threadId", NULL, Native_threadId },
     { "megler/Native", "threadNiceOf", NULL, Native_threadNiceOf },
     { "megler/Native", "threadNiceGet", NULL, Native_threadNiceGet },
     { "megler/Native", "uptimeNanos", NULL, Native_uptimeNanos },
+    { "android/os/SystemClock", "nativeThreadNanos", "()J", SystemClock_threadNanos },
     { "megler/Native", "frameMark", NULL, Native_frameMark },
     { "megler/Native", "mainStarted", NULL, Native_mainStarted },
     { "megler/Native", "heapBound", NULL, Native_heapBound },
@@ -2552,6 +3544,7 @@ static const mg_jhle k_native[] = {
     { "megler/Native", "presentRect", NULL, Native_presentRect },
     { "megler/Native", "checkPartial", NULL, Native_checkPartial },
     { "megler/Native", "flag", NULL, Native_flag },
+    { "megler/Native", "gmsApart", NULL, Native_gmsApart },
     { "megler/Native", "listFolder", NULL, Native_listFolder },
     { "megler/Native", "storageThumbnail", NULL, Native_storageThumbnail },
     { "megler/Native", "askClearData", NULL, Native_askClearData },
@@ -2594,7 +3587,7 @@ N(Absent)
     if (i < (int)MG_COUNT(said)) said[i] = cls;
     who[0] = 0;
     for (up = f ? f->prev : NULL, n = 0; up && n < 5 && k + 120 < sizeof(who); up = up->prev, n++)
-        k += (size_t)snprintf(who + k, sizeof(who) - k, "%s%s.%s", n ? " < " : "", up->m->cls->name, up->m->name);
+        k += mg_put(who + k, sizeof(who) - k, "%s%s.%s", n ? " < " : "", up->m->cls->name, up->m->name);
     mg_warn("java: %s is not there yet: its native methods answer nothing (first asked by %s)", cls ? cls->name : "a class of the framework", who[0] ? who : "the layer");
 }
 static const mg_jhle k_absent[] = {
@@ -2683,7 +3676,18 @@ static bool present_canvas(void *user, void *canvas, int width, int height)
     return true;
 }
 
-void mg_java_get_stats(mg_java_stats *out) { *out = J.stats; }
+void mg_java_get_stats(mg_java_stats *out)
+{
+    const i32 since = g_main_idle_since;
+    *out = J.stats;
+    out->idle_ms = g_main_idle_ms + (since ? (i32)(u32)(mg_time_monotonic_ns() / 1000000u) - since : 0);
+}
+
+const char *mg_java_apk_path(int number, bool *own)
+{
+    *own = number >= 0 && number < FIRST_LIBRARY_APK;
+    return mg_java_apk(number) ? J.apk_path[number] : NULL;
+}
 
 const struct mg_zip *mg_java_apk(int number)
 {
@@ -2744,7 +3748,7 @@ static void meter_read(meter_sum *r)
     r->present = t_present_ns;
     mg_dvm_thread_costs(&c);
     r->executed = c.executed;
-    r->waited = c.waited_ns;
+    r->waited = c.waited_ns + t_poll_ns;
     r->native = c.native_ns;
     r->natives = c.natives;
     r->alloc = c.alloc_ns;
@@ -2860,7 +3864,7 @@ static void name_groups_said(name_groups *k, int most, char *out, size_t cap)
         for (j = 0; j < k->n; j++)
             if (k->g[j].count && (best == k->n || k->g[j].count > k->g[best].count)) best = j;
         if (best == k->n) break;
-        at += (size_t)snprintf(out + at, cap - at, "%s%u %s", i ? ", " : "", (unsigned)k->g[best].count, k->g[best].name);
+        at += mg_put(out + at, cap - at, "%s%u %s", i ? ", " : "", (unsigned)k->g[best].count, k->g[best].name);
         k->g[best].count = 0;
     }
 }
@@ -2931,34 +3935,57 @@ static MG_HOSTCB const char *map_whose(const void *base, size_t size)
  */
 typedef struct addr_reading {
     bool valid;
-    u64 at;
+    u64 at, took;              /* when, and how long the walk took (ns) */
     u32 free_mb, largest, reserved, committed;
+    u64 held;                  /* what the app held then: its use, and its views (memory_held) */
 } addr_reading;
 
-static void meter_census(const addr_reading *addr_cached)
+static void meter_census(addr_reading *addr_cached)
 {
     u64 process = mg_mem_usage();
     mg_dvm_stats s;
-    char mem[1500];
+    mg_host_address_kinds census_k;
+    bool have_census = false;
+    char mem[1700];
+    memset(&census_k, 0, sizeof(census_k));
     mg_dvm_get_stats(&s);
     mem[0] = 0;
     if (process) {
+        const u64 census_began = mg_time_monotonic_ns();
+        have_census = mg_host_address_census(&census_k, address_whose);
+        if (have_census && census_k.has_space && addr_cached) {
+            const u64 now = mg_time_monotonic_ns();
+            addr_cached->valid = true;
+            addr_cached->at = now;
+            /* (How long the plain walk takes decides how often it is done, mg_java_walk_due: the census, which asks whose each allocation is, takes longer.) */
+            if (!addr_cached->took) addr_cached->took = now - census_began;
+            addr_cached->free_mb = census_k.free_mb;
+            addr_cached->largest = census_k.largest_free_mb;
+            addr_cached->reserved = census_k.reserved_mb;
+            addr_cached->committed = census_k.committed_mb;
+            addr_cached->held = process + ((u64)mg_views_kb() << 10);
+        }
+    }
+    if (process) {
         /* And the parts of it the core can name: the Java heap's memory, the DEX files, what madvise has given back. */
         mg_dvm_heap_info hi;
-        u64 dex_read = 0, dex_viewed = 0, given = 0, again = 0, anon = 0, files = 0, cached = 0, text = 0, text_filled = 0, text_shared = 0;
+        u64 dex_read = 0, dex_viewed = 0, given = 0, again = 0, anon = 0, files = 0, cached = 0, text = 0, text_filled = 0, text_shared = 0, text_shown = 0,
+            text_made = 0;
         u32 caches = 0, compactions = 0, dex_out_files = 0;
         u64 dex_left_out = 0, dex_copied = 0, bitmap_bytes = 0, big_bytes = 0;
         u32 bitmaps = 0, bigs, oat_views = 0;
         u64 oat_bytes = 0;
-        char code[160], commit[120], compacted[64], dex_out[120], fitted[80], oat[96];
+        char code[260], commit[120], compacted[64], dex_out[120], fitted[80], oat[96];
         u64 commit_private = 0, commit_shared = 0, compacted_bytes = 0;
         mg_dvm_heap_stats(&hi);
         /* (Their code and read-only data, in sections their copies share and filled as touched, ld/mg_ld_text.c: not in the line's own memory.) */
         mg_ld_text_totals(&text, &text_filled, &text_shared);
+        mg_ld_text_shown(&text_shown, &text_made);
         code[0] = 0;
         if (text)
-            snprintf(code, sizeof(code), ", and their code and read-only data %u MB filled of %u MB, %u MB more mapped by their copies in other scopes",
-                     (unsigned)(text_filled >> 20), (unsigned)(text >> 20), (unsigned)(text_shared >> 20));
+            snprintf(code, sizeof(code), ", and their code and read-only data %u MB filled of %u MB (%u MB are their files' own pages, but for %u KB the patch changed), "
+                     "%u MB more mapped by their copies in other scopes", (unsigned)(text_filled >> 20), (unsigned)(text >> 20), (unsigned)(text_shown >> 20),
+                     (unsigned)(text_made >> 10), (unsigned)(text_shared >> 20));
         mg_dvm_dex_memory(&dex_read, &dex_viewed);
         /* (And the bitmaps' pixels, and the core's big blocks at the top of the addresses: mg_base.c, "big blocks".) */
         mg_java_gfx_stats(&bitmap_bytes, &bitmaps);
@@ -3008,6 +4035,13 @@ static void meter_census(const addr_reading *addr_cached)
                  (unsigned)(mg_g_malloc_bytes() >> 20), (unsigned)(cached >> 10), (unsigned)caches, (unsigned)(anon >> 20), (unsigned)(files >> 20), oat,
                  (unsigned)(given >> 20), (unsigned)(again >> 20), (unsigned)(bitmap_bytes >> 20), (unsigned)bitmaps, (unsigned)(big_bytes >> 20),
                  (unsigned)bigs);
+        {
+            u64 paged, paged_in;
+            const size_t used = strlen(mem);
+            mg_mem_paged_stats(&paged, &paged_in);
+            if (paged && used < sizeof(mem))
+                snprintf(mem + used, sizeof(mem) - used, "; behind a file of its own %u MB, %u of them in memory", (unsigned)(paged >> 20), (unsigned)(paged_in >> 20));
+        }
         /*
          * And the addresses: a 32-bit process has 2 GB of them, and what the next allocation needs is a stretch of them free,
          * whoever makes it. Yandex Maps ran out of them with 1.2 GB of its 2 GB of memory used, and the shell's own drawing
@@ -3017,7 +4051,13 @@ static void meter_census(const addr_reading *addr_cached)
             u32 free_mb = 0, largest = 0, reserved = 0, committed = 0;
             size_t used = strlen(mem);
             bool have_addr = false;
-            if (addr_cached && addr_cached->valid && mg_time_monotonic_ns() - addr_cached->at < 3000000000ull) {
+            if (have_census && census_k.has_space) {
+                free_mb = census_k.free_mb;
+                largest = census_k.largest_free_mb;
+                reserved = census_k.reserved_mb;
+                committed = census_k.committed_mb;
+                have_addr = true;
+            } else if (addr_cached && addr_cached->valid && mg_time_monotonic_ns() - addr_cached->at < 3000000000ull) {
                 free_mb = addr_cached->free_mb;
                 largest = addr_cached->largest;
                 reserved = addr_cached->reserved;
@@ -3131,13 +4171,13 @@ static void meter_census(const addr_reading *addr_cached)
      * stack is committed whole for Android code (mg_thread_whole_stack), so it is memory, not only addresses. Where the
      * memory line's parts do not add up, this says where the rest is.
      */
-    if (process) {
-        mg_host_address_kinds k;
+    if (process && have_census) {
+        const mg_host_address_kinds k = census_k;
         u32 gpu_used = 0, gpu_budget = 0, threads = 0, attached = 0;
         u64 frames = 0, c_reserved = 0, c_peak = 0;
         char sizes[700], chunks[100], system[160];
         int i, o;
-        if (mg_host_address_census(&k, address_whose)) {
+        {
             sizes[0] = system[0] = 0;
             /* (And the threads that are not the core's, on stacks of the size the program's header gives: mg_host.h.) */
             if (k.program_stacks)
@@ -3450,11 +4490,11 @@ static void hot_say(u32 samples, u32 outside, u32 collecting)
             }
         if (!best || best * 100 < samples) break;
         if (g_hot[at_best].from)
-            at += (size_t)snprintf(line + at, sizeof(line) - at, ", %u%% %s.%s (native, from %s.%s)", (unsigned)(best * 100 / samples),
-                                   g_hot[at_best].m->cls->name, g_hot[at_best].m->name, g_hot[at_best].from->cls->name, g_hot[at_best].from->name);
+            at += mg_put(line + at, sizeof(line) - at, ", %u%% %s.%s (native, from %s.%s)", (unsigned)(best * 100 / samples),
+                         g_hot[at_best].m->cls->name, g_hot[at_best].m->name, g_hot[at_best].from->cls->name, g_hot[at_best].from->name);
         else
-            at += (size_t)snprintf(line + at, sizeof(line) - at, ", %u%% %s.%s%s", (unsigned)(best * 100 / samples), g_hot[at_best].m->cls->name,
-                                   g_hot[at_best].m->name, (g_hot[at_best].m->flags & DVM_ACC_NATIVE) ? " (native)" : "");
+            at += mg_put(line + at, sizeof(line) - at, ", %u%% %s.%s%s", (unsigned)(best * 100 / samples), g_hot[at_best].m->cls->name,
+                         g_hot[at_best].m->name, (g_hot[at_best].m->flags & DVM_ACC_NATIVE) ? " (native)" : "");
         g_hot[at_best].n = 0;
     }
     mg_info("%s", line);
@@ -3464,14 +4504,37 @@ static void hot_say(u32 samples, u32 outside, u32 collecting)
  * Whether the main thread is in a wait: Object.wait (a lock's, a latch's, Thread.join's, LockSupport's here), or waiting to
  * enter a monitor. One it stands in for STUCK_AFTER_NS on one object, with no more than 250 ms out of it at a time (a wait in a
  * loop of short ones), is said with the stacks once each time (mg_dvm_stuck_say), three times a run at most: an app whose
- * screen stays black or frozen with its main thread waiting says on what. Its looper's wait for the next message is not one:
- * the first that stands so long is found to be the looper's (its queue is then known, `idle_on`, and its waits are passed by).
+ * screen stays black or frozen with its main thread waiting says on what. Its looper's wait for the next message is not one: the
+ * object of the first such is its queue (`idle_on`), whose waits are passed by. (That was found out only when a wait had stood so
+ * long, by its stack: and where the thread had left it for a frame by the time it was stopped, a main thread that drew all the
+ * while was said to stand, twice a run at times, and the one that stood for good later was not said any more.)
  */
 #define STUCK_AFTER_NS 5000000000ull
+/* (The flag stuck-ms-<N>: after so many ms, 100 to 60000, for a wait that is long and ends, as Play Store's before its first frame.) */
+static void stuck_ms_flag(const char *rest, void *user)
+{
+    const int n = atoi(rest);
+    if (n >= 100 && n <= 60000) *(u64 *)user = (u64)n * 1000000ull;
+}
 static bool main_waits(const mg_dvm_thread *t, const mg_dvm_method *m)
 {
     if (t->waiting_monitor) return true;
-    return m && (m->flags & DVM_ACC_NATIVE) && !strcmp(m->name, "wait") && !strcmp(m->cls->name, "java/lang/Object");
+    return m && (m->flags & DVM_ACC_NATIVE) && ((!strcmp(m->name, "wait") && !strcmp(m->cls->name, "java/lang/Object")) ||
+                                                (!strcmp(m->name, "nativePollOnce") && !strcmp(m->cls->name, "android/os/MessageQueue")));
+}
+
+/*
+ * Under ART, whose threads write none of that: the main thread's state as ART has it (mg_artvm_thread_state), which is a native method's while its looper waits for a
+ * message. Looked at ten times a second while it is in a wait; one it is in every time for STUCK_AFTER_NS is said with where every other thread is (megler.Stuck),
+ * three times a run at most.
+ */
+static const mg_gthread *volatile g_art_main;
+/* The wait it is in: 0 for none, else which kind, so that a monitor waited for straight after an Object.wait is another wait. */
+static int art_main_waits(void)
+{
+    const mg_gthread *t = g_art_main;
+    const int state = t ? mg_artvm_thread_state(t) : 0;
+    return state == MG_ART_WAITING || state == MG_ART_TIMED_WAITING ? 1 : state == MG_ART_SLEEPING ? 2 : state == MG_ART_BLOCKED ? 3 : 0;
 }
 
 /* Whether the main thread, in a wait(), waits from MessageQueue.next: its looper's, for the next message. The method found once is kept. */
@@ -3767,7 +4830,8 @@ static bool hot_rests(void) { return mg_run_paused() && !mg_audio_heard_within(1
 
 /*
  * Memory running short, told as Android tells it. Android's ActivityManager tells a process whose memory runs low
- * onTrimMemory -- TRIM_MEMORY_RUNNING_MODERATE (5), _LOW (10), _CRITICAL (15) as it gets worse, each once as the level
+ * onTrimMemory -- TRIM_MEMORY_RUNNING_MODERATE (5), _LOW (10), _CRITICAL (15) as it gets worse, and to one nobody sees
+ * TRIM_MEMORY_BACKGROUND (40), _MODERATE (60), _COMPLETE (80), each once as the level
  * rises -- and, once its low-memory killer has had to end other processes, onLowMemory, after which ActivityThread collects
  * the heap. Chromium answers the critical ones with its memory pressure: V8 collects all it can and gives its free pages
  * back, Blink and Skia drop their caches, PartitionAlloc gives back what is free. Megler never told an app any of it (but
@@ -3778,10 +4842,15 @@ static bool hot_rests(void) { return mg_run_paused() && !mg_audio_heard_within(1
  *
  * The level, every ten seconds with the memory lines and every two while memory is short: by the addresses free on a 32-bit
  * host (under 384 MB moderate, 256 low, 160 -- or a largest stretch under 24 MB -- critical), by the use against the limit
- * where there is one (80%, 88%, 95%); the worse of the two. Told once as it rises, from the app's main loop (EV_MEMORY,
- * megler.AppRunner.memoryShort); onLowMemory with the critical level, and again at most once a minute while it stays; the
- * level forgotten once memory is back (512 MB of addresses free, under 70% of the limit), as ActivityManager forgets it.
- * An app's mapping refused for want of room (mg_mmap_refused) is the critical level at once.
+ * where there is one (80%, 88%, 95%); and, where the system ends an app once the whole phone runs short (BlackBerry 10), by
+ * what is left until then (mg_mem_room: under 150 MB, 90, 40), looked at twice a second as it is one question; the worst of
+ * them. Told once as it rises, from the app's main loop (EV_MEMORY, megler.AppRunner.memoryShort); onLowMemory with the
+ * critical level, and again at most once a minute while it stays; the level forgotten once memory is back (512 MB of addresses
+ * free, under 70% of the limit, 220 MB of the phone's), as ActivityManager forgets it. An app's mapping refused for want of
+ * room (mg_mmap_refused) is the critical level at once.
+ *
+ * On BlackBerry 10 the first of those levels is also where the copies of the Android root's files in the phone's memory go (mg_ram_files_give_back): an app out
+ * of sight was closed by the phone with 35 MB left while Megler kept 200 there for the next app's start (Facebook Lite on two Passports, 0.1.0.78).
  *
  * And what the core itself keeps goes first: at the critical level for want of addresses the bitmaps' region where no bitmap
  * is in it (mg_base.c), and the heap's tail (artvm/mg_artvm.c), 64 MB each. Arknights ended so on the HP Elite x3 (0.1.0.974),
@@ -3795,12 +4864,15 @@ static bool java_runs(void);
 static struct {
     int told;                  /* the level last told, 0 none */
     bool short_seen;           /* the last look found memory short: look again in two seconds */
-    bool addr_short;           /* the last address-space walk found fewer than 512 MB free: walk again in two seconds */
     addr_reading addr;         /* the last address-space walk (reused between 10 s walks when only commit is short, and by meter_census) */
     u64 low_at;                /* when onLowMemory was last told */
     u32 refused;               /* mg_mmap_refused at the last look */
+    bool nearly_said;          /* the address map said as they were nearly gone, and not many free since */
+    int phone;                 /* the level of the phone's own memory at the last look (mg_java_room_level) */
+    bool behind;               /* the app was out of sight at the last look: it is told other levels then */
     volatile i32 test_free, test_largest, test_used, test_limit;   /* mg_java_memory_measures_test: MB, -1 as measured */
-} P = { 0, false, false, { false, 0, 0, 0, 0, 0 }, 0, 0, -1, -1, -1, -1 };
+    volatile i32 test_room;    /* mg_java_memory_room_test: MB, -1 as measured */
+} P = { 0, false, { false, 0, 0, 0, 0, 0, 0, 0 }, 0, 0, false, 0, false, -1, -1, -1, -1, -1 };
 
 void mg_java_memory_measures_test(int free_mb, int largest_mb, int used_mb, int limit_mb)
 {
@@ -3809,6 +4881,7 @@ void mg_java_memory_measures_test(int free_mb, int largest_mb, int used_mb, int 
     mg_atomic_xchg(&P.test_used, used_mb);
     mg_atomic_xchg(&P.test_limit, limit_mb);
 }
+void mg_java_memory_room_test(int mb) { mg_atomic_xchg(&P.test_room, mb); }
 
 int mg_java_trim_level(bool addresses, u32 free_mb, u32 largest_mb, u64 used, u64 limit, bool *recovered)
 {
@@ -3831,17 +4904,82 @@ int mg_java_trim_level(bool addresses, u32 free_mb, u32 largest_mb, u64 used, u6
     return level;
 }
 
+/* The same by what the phone itself has left until its system ends an app (mg_mem_room; ~0: nothing of the kind is known). */
+int mg_java_room_level(u64 room, bool *recovered)
+{
+    const int level = room < (u64)40 << 20 ? 15 : room < (u64)90 << 20 ? 10 : room < (u64)150 << 20 ? 5 : 0;
+    if (recovered) *recovered = room >= (u64)220 << 20;
+    return level;
+}
+
+/* The phone's room as a look goes by it: a test's, and none known where a test sets the other measures. */
+static u64 memory_room(void)
+{
+    const i32 test = P.test_room;
+    return test >= 0 ? (u64)(u32)test << 20 : P.test_free >= 0 || P.test_limit >= 0 ? ~(u64)0 : mg_mem_room();
+}
+
+/* Whether to look now: the phone's memory has fallen by a level since the last look. (An app takes 100 MB in a second or two, and the
+   home screen ends one as quickly.) */
+static bool memory_look_now(void) { return mg_java_room_level(memory_room(), NULL) > P.phone; }
+
 /* Whether to look again soon: memory was short at the last look, an app's mapping has been refused since, or a test sets the measures. */
 static bool memory_look_soon(void) { return P.short_seen || mg_mmap_refused() != P.refused || P.test_free >= 0 || P.test_limit >= 0; }
 
+/*
+ * How long to wait before something that took `took` is done again: `times` that, so that it costs one part in `times` of a core,
+ * but `least` seconds, and two minutes at the most. Walking the addresses of an app that has them in thousands of pieces, for the
+ * look and for the memory's lines, took 9.7% of a core of an HP Elite x3 while the app stood still (Instagram Lite, 0.1.0.980).
+ */
+static u64 cost_wait(u64 took, u32 times, u32 least)
+{
+    const u64 wait = took * times, low = (u64)least * 1000000000ull;
+    return wait < low ? low : wait > 120000000000ull ? 120000000000ull : wait;
+}
+
+/* What the app holds of memory and of addresses, as far as is known without a walk: its use as the system counts it, and the views of files and sections. */
+static u64 memory_held(u64 used) { return used + ((u64)mg_views_kb() << 10); }
+
+/*
+ * Whether the address space is to be walked again, `since` ns after the last walk, which took `took` ns and found `free_mb` MB free, the
+ * app holding `grown` bytes more than then: every two seconds while addresses are short, every ten while there are plenty, but
+ * for no more than a twentieth of a core, and a hundredth. (An app may spend them quickly: X's WebView went from 433 MB free to
+ * 84 in seventy seconds. So as soon as it holds 48 MB more than at the last walk it is as if they were short, twenty seconds at the
+ * most, and with less than 1 GB free a minute is the longest wait.)
+ *
+ * And an app that stands still spends none, with fewer than 512 MB free as well: while it holds what it did at the last walk, to
+ * 4 MB, and 256 are free, a hundredth of a core is enough, and twenty seconds the longest wait. (Facebook left alone on the HP Elite
+ * x3, 479 MB free: its walks took 5% of a core for as long as it was looked at, of the 25 it used in all; 0.1.0.1008.)
+ */
+bool mg_java_walk_due(u64 since, u64 took, u32 free_mb, u64 grown)
+{
+    u64 wait;
+    if (free_mb < 512 || grown >= (u64)48 << 20) {
+        wait = cost_wait(took, free_mb >= 256 && grown < (u64)4 << 20 ? 100 : 20, 2);
+        return since >= (wait > 20000000000ull ? 20000000000ull : wait);
+    }
+    wait = cost_wait(took, 100, 10);
+    return since >= (free_mb < 1024 && wait > 60000000000ull ? 60000000000ull : wait);
+}
+
 static void memory_look(u64 now)
 {
-    u32 free_mb = 0, largest = 0, reserved = 0, committed = 0, refused = mg_mmap_refused();
+    u32 free_mb = 0, largest = 0, reserved = 0, committed = 0, refused = mg_mmap_refused(), each;
     bool addresses = false, recovered = false, low = false;
     u64 used = mg_mem_usage(), limit = mg_mem_limit();
-    int level;
-    bool no_room = false;
-    char why[200];
+    const u64 room = memory_room();
+    int level, phone;
+    bool no_room = false, phone_back = true;
+    char why[260];
+    /* (Addresses kept in reserve had to be given to an allocation that found no room: they are out, whatever has come free since. Of the apps on the HP Elite
+       x3 none but the two games that end for them ever took one -- Subway Surfers lived on with them, 90 to 140 MB free in stretches of 4 at most.) */
+    {
+        static u32 most;
+        u32 count = 0;
+        mg_host_reserve_held(&count);
+        if (count > most) most = count;
+        else if (count < most) mg_apart_short("an allocation found no room but in the addresses kept in reserve", 0);
+    }
     if (P.test_free >= 0) {
         free_mb = (u32)P.test_free;
         largest = P.test_largest >= 0 ? (u32)P.test_largest : free_mb;
@@ -3851,10 +4989,13 @@ static void memory_look(u64 now)
          * Walking the 2 GB address space with VirtualQuery costs ~100 ms of kernel CPU on a 1 GB phone (Lumia 830). An app
          * that sits above 70% of its 390 MB commit limit keeps P.short_seen set even with >1 GB of address space free: keep
          * checking the commit limit every 2 s, and walk the address space again every 2 s only while addresses themselves are
-         * short (<512 MB free) or a mapping was refused; otherwise once every 10 s.
+         * short (<512 MB free) or a mapping was refused; otherwise once every 10 s (mg_java_walk_due).
          */
-        const bool walk = !P.addr.valid || P.addr_short || refused != P.refused || now - P.addr.at >= 10000000000ull;
+        const u64 held = memory_held(used);
+        const bool walk = !P.addr.valid || refused != P.refused ||
+                          mg_java_walk_due(now - P.addr.at, P.addr.took, P.addr.free_mb, held > P.addr.held ? held - P.addr.held : 0);
         if (walk) {
+            const u64 began = mg_time_monotonic_ns();
             addresses = mg_host_address_space(&free_mb, &largest, &reserved, &committed);
             /*
              * The reserves of addresses (mg_host.h): given only to an allocation that found no room, never because the
@@ -3865,11 +5006,12 @@ static void memory_look(u64 now)
             if (addresses && mg_host_reserve_refill()) addresses = mg_host_address_space(&free_mb, &largest, &reserved, &committed);
             P.addr.valid = addresses;
             P.addr.at = now;
+            P.addr.took = mg_time_monotonic_ns() - began;
             P.addr.free_mb = free_mb;
             P.addr.largest = largest;
             P.addr.reserved = reserved;
             P.addr.committed = committed;
-            P.addr_short = addresses && free_mb < 512;
+            P.addr.held = held;
         } else {
             addresses = P.addr.valid;
             free_mb = P.addr.free_mb;
@@ -3882,7 +5024,37 @@ static void memory_look(u64 now)
         used = (u64)(u32)(P.test_used >= 0 ? P.test_used : 0) << 20;
         limit = (u64)(u32)P.test_limit << 20;
     }
-    level = mg_java_trim_level(addresses, free_mb, largest, used, limit, &recovered);
+    /*
+     * The levels are for the 2 GB of addresses a 32-bit process has on Windows. In one of 1 GB, a quarter of them the
+     * system's (iOS), a small app has fewer free than their first from its start -- 380 MB, on the iPad 2 -- and was told
+     * that memory runs low for as long as it ran: there a megabyte counts for two.
+     */
+    each = addresses && P.test_free < 0 && free_mb + reserved + committed <= 1100 ? 2 : 1;
+    level = mg_java_trim_level(addresses, free_mb * each, largest * each, used, limit, &recovered);
+    phone = P.phone = mg_java_room_level(room, &phone_back);
+    /* (What Megler itself keeps in the phone's memory for the next starts goes first: 200 MB, of which an app out of sight holds nearly all by itself.) */
+    if (phone) mg_ram_files_give_back(phone >= 10 || mg_run_paused());
+    if (phone > level) level = phone;
+    if (!phone_back) recovered = false;
+    /* (And where they are nearly gone, the address map: what holds them before something finds no room. On iOS that is often
+       iOS's own -- CoreFoundation's malloc on the main thread -- which ends the process with no word of whose they were. Once
+       each time they fall so low: a game may live there, and a run says six maps in all, which one that failed needs too.) */
+    mg_apart_tick();
+    if (addresses && P.test_free < 0) {
+        if (free_mb < 64 && !P.nearly_said) {
+            P.nearly_said = true;
+            mg_apart_short("few of the process's addresses were left", 0);
+            mg_host_address_map("addresses nearly gone", false);
+        } else if (free_mb >= 128) P.nearly_said = false;
+    }
+    /*
+     * And in a process of 1 GB of addresses or less (iOS), the reserve given back when fewer than 48 MB are free, to whoever
+     * comes next: there what runs out is the whole, cut into small pieces -- 31 MB free in stretches of 2 MB at most when
+     * Google's sign-in ended on the iPad 2 -- and what then needs a stretch is iOS's own, which no reserve can be given to:
+     * malloc's next region (8 MB), CoreGraphics' bitmaps. The one reserve kept there (run/mg_run.c) is that stretch.
+     */
+    if (addresses && P.test_free < 0 && free_mb < 48 && free_mb + reserved + committed <= 1100 && mg_host_reserve_held(NULL))
+        mg_host_reserve_free_for(1, "the addresses nearly gone, for iOS's own allocations: a stretch of them in one piece");
     if (refused != P.refused) {
         /* (A mapping the app asked for found no room: the addresses are out, whatever the count says.) */
         P.refused = refused;
@@ -3893,7 +5065,7 @@ static void memory_look(u64 now)
     P.short_seen = level > 0 || !recovered;
     if (addresses) {
         if (free_mb < 384 || free_mb >= 512) mg_artvm_stacks_short(free_mb < 384);
-        if (no_room || mg_java_trim_level(true, free_mb, largest, 0, 0, NULL) == 15) {
+        if (no_room || mg_java_trim_level(true, free_mb * each, largest * each, 0, 0, NULL) == 15) {
             if (free_mb < 160) mg_artvm_heap_low("fewer than 160 MB of addresses free");
             else mg_artvm_heap_short("the addresses run short");
             if (mg_big_region_give_up(0, "whatever needs them next: the addresses run short")) mg_room_note();
@@ -3906,6 +5078,11 @@ static void memory_look(u64 now)
         P.told = 0;
         return;
     }
+    /* (Gone out of sight, or come back: the level it is at is told anew, by the number an app has it by there.) */
+    if (P.behind != mg_run_paused()) {
+        P.behind = !P.behind;
+        P.told = 0;
+    }
     if (level == 15 && (!P.low_at || now - P.low_at >= 60000000000ull)) {
         low = true;
         P.low_at = now ? now : 1;
@@ -3917,22 +5094,26 @@ static void memory_look(u64 now)
         size_t n = strlen(why);
         snprintf(why + n, sizeof(why) - n, "%s%u MB in use of %u", n ? "; " : "", (unsigned)(used >> 20), (unsigned)(limit >> 20));
     }
+    if (room != ~(u64)0) {
+        size_t n = strlen(why);
+        snprintf(why + n, sizeof(why) - n, "%s%u MB of the phone's left until its system ends an app", n ? "; " : "", (unsigned)(room >> 20));
+    }
     if (no_room) {
         size_t n = strlen(why);
         snprintf(why + n, sizeof(why) - n, "%s%u of the app's mappings found no room so far", n ? "; " : "", (unsigned)refused);
     }
     {
         /* (The level only as it rises; onLowMemory alone where it stays critical a minute on.) */
-        const int tell = level > P.told ? level : 0;
+        const int tell = level > P.told ? level : 0, said = !P.behind ? tell : tell == 5 ? 40 : tell == 10 ? 60 : tell == 15 ? 80 : 0;
         if (tell)
             mg_info("memory: running short (%s): the app is told onTrimMemory(%d)%s, as Android tells a process whose memory runs low",
-                    why[0] ? why : "as measured", tell, low ? " and onLowMemory" : "");
+                    why[0] ? why : "as measured", said, low ? " and onLowMemory" : "");
         else
             mg_info("memory: still short (%s): the app is told onLowMemory again", why[0] ? why : "as measured");
         if (tell) P.told = tell;
         /* (And at the critical level, for want of addresses, the address map: what holds them before something finds no room.) */
         if (tell == 15 && addresses) mg_host_address_map("memory running short", false);
-        push_event(EV_MEMORY, tell, low ? 1 : 0, 0);
+        push_event(EV_MEMORY, said, low ? 1 : 0, 0);
     }
 }
 
@@ -3941,22 +5122,29 @@ static MG_HOSTCB void hot_main(void *arg)
     u32 samples = 0, outside = 0, collecting = 0, stuck_said = 0;
     /* (With the flag stuck-all, a wait is said again every 2 s, 8 reports in all: what the other threads do meanwhile.) */
     int stuck_all = -1;
-    u64 stuck_said_at = 0;
+    u64 stuck_said_at = 0, stuck_after = STUCK_AFTER_NS;
     u64 since = mg_time_monotonic_ns(), wait_since = 0, wait_last = 0, looked_at = since;
+    u64 said_at = 0, census_at = 0, census_took = 0;    /* the last ten seconds that were said; the memory's lines, and what they took */
+    i32 idle_ms = 0;
     const void *wait_on = NULL, *idle_on = NULL, *slot_on = NULL;
     bool wait_said = false, idle_before = false;
+    int art_wait = 0;                  /* under ART: the kind of wait the main thread was in when last looked at (art_main_waits) */
     int slot = -1;                     /* the wait() the last sample found the main thread in (g_waits), -1 none */
     /*
      * Under ART the main thread is sampled by ART's sampler (artvm/mg_artvm.c, mg_artvm_hot_start): the method this one
      * reads is the one Megler's own interpreter writes, which ART never does ("outside Java 100%"). This thread then wakes
-     * every 500 ms for the memory's look and says ART's sampler's lines every 10 s in place of its own.
+     * every 500 ms (100 before the app's first frame, and while the main thread stands in a wait) for the memory's look and says ART's sampler's lines every 10 s in place
+     * of its own -- and once at the first frame, what they hold of its start: it was lost among the waits that come after it.
      */
     const bool art = mg_artvm_routed();
+    /* (On two cores or fewer every 20 ms, idle or not: every 5 took 6 to 12% of one of an iPad 2's, whose app wanted both.) */
+    const bool seldom = !art && mg_cpu_count() <= 2 && !mg_flag("hot-often");
+    bool started = !art;
     (void)arg;
+    mg_flags_each("stuck-ms-", stuck_ms_flag, &stuck_after);
     /* (Memory running short: nothing told this app yet; what was refused before it ran is not its news.) */
-    P.told = 0;
+    P.told = P.phone = 0;
     P.short_seen = false;
-    P.addr_short = false;
     P.addr.valid = false;
     P.addr.at = 0;
     P.low_at = 0;
@@ -3974,11 +5162,24 @@ static MG_HOSTCB void hot_main(void *arg)
          * within 20 ms, every 5 from then on. Under ART, whose sampler takes the samples (above), twice a second, for the
          * memory's look and the ten seconds' lines alone.
          */
-        const u32 weight = art ? 100 : idle_before ? 4 : 1;
-        mg_sleep_ns(art ? 500000000ull : idle_before ? 20000000ull : 5000000ull);
+        const u32 weight = art ? 100 : idle_before || seldom ? 4 : 1;
+        mg_sleep_ns(art ? started && !wait_since ? 500000000ull : 100000000ull : idle_before || seldom ? 20000000ull : 5000000ull);
         idle_before = false;
         /* An app that has ended has no main thread to sample: the sampler ends with it, and wakes an ended app's process no more. */
         if (mg_run_over()) return;
+        if (art) {
+            const u64 at = mg_time_monotonic_ns();
+            const int kind = art_main_waits();
+            if (kind != art_wait) {
+                art_wait = kind;
+                wait_since = kind ? at : 0;
+                wait_said = false;
+            } else if (kind && !wait_said && stuck_said < 6 && at - wait_since >= stuck_after) {      /* (Six times a run: the wait an app never leaves may come after some that it did.) */
+                wait_said = true;
+                stuck_said++;
+                mg_artvm_stuck_say((int)((at - wait_since) / 1000000000ull));
+            }
+        }
         t = art ? NULL : g_hot_main;
         m = t ? t->running : NULL;
         if (m && (m->flags & DVM_ACC_NATIVE)) from = t->running_from;
@@ -4000,7 +5201,10 @@ static MG_HOSTCB void hot_main(void *arg)
                 slot = -1;
             }
             /* Idle: in wait() from MessageQueue.next, its looper's wait for the next message (main_idle). */
-            if (waits && now_on && !t->waiting_monitor && main_idle(t)) idle_before = true;
+            if (waits && now_on && !t->waiting_monitor && main_idle(t)) {
+                idle_before = true;
+                idle_on = now_on;
+            }
             if (waits && now_on) {
                 const bool enter = t->waiting_monitor != NULL;
                 const int i = wait_slot(t->waiting_cls, t->waiting_caller, enter);
@@ -4027,12 +5231,13 @@ static MG_HOSTCB void hot_main(void *arg)
                     wait_last = at;
                     if (stuck_all < 0) stuck_all = mg_flag("stuck-all") ? 1 : 0;
                     if (wait_said && stuck_all && stuck_said < 8 && at - stuck_said_at >= 2000000000ull) wait_said = false;
-                    if (!wait_said && stuck_said < (stuck_all ? 8u : 3u) && at - wait_since >= STUCK_AFTER_NS) {
+                    if (!wait_said && stuck_said < (stuck_all ? 8u : 3u) && at - wait_since >= stuck_after) {
                         const void *idle = NULL;
                         wait_said = true;
                         stuck_said_at = at;
                         if (mg_dvm_stuck_say((mg_dvm_thread *)t, (double)(at - wait_since) / 1e9, &idle)) stuck_said++;
                         else if (idle) idle_on = idle;
+                        else wait_since = 0;                 /* out of it by the time it was stopped */
                     }
                 }
             } else if (wait_since && at - wait_last > 250000000ull) {
@@ -4055,14 +5260,35 @@ static MG_HOSTCB void hot_main(void *arg)
             if ((m->flags & DVM_ACC_NATIVE) && !main_waits(t, m)) hot_native(t, m);
         }
         now = mg_time_monotonic_ns();
+        if (!started && mg_cpu_marked(MG_CPU_FIRST_FRAME)) {
+            started = true;
+            if (mg_flag("probe-pages")) mg_host_pages_said("at the app's first frame");
+            mg_info("hot: the app's first frame has come: what its main thread did until then%s", said_at ? " (since the lines before)" : "");
+            mg_artvm_hot_say();
+            mg_artvm_stubs_say();
+            since = now;
+        }
         /* (Memory running short: looked at with the memory lines, and every two seconds while it is.) */
-        if (now - looked_at >= (memory_look_soon() ? 2000000000ull : 10000000000ull)) {
+        if (now - looked_at >= (memory_look_soon() ? 2000000000ull : 10000000000ull) || memory_look_now()) {
             looked_at = now;
             memory_look(now);
         }
         if (now - since >= 10000000000ull) {
+            /*
+             * An app at rest -- its main thread waited for a message all the ten seconds long -- is said once a minute, on ART,
+             * whose sampler goes on counting until it is asked; the memory's lines come no oftener than they cost a hundredth
+             * of a core (cost_wait).
+             */
+            mg_java_stats stats;
+            bool still;
+            mg_java_get_stats(&stats);
+            still = art && stats.idle_ms - idle_ms >= 9500 && said_at && now - said_at < 60000000000ull && !memory_look_soon();
+            idle_ms = stats.idle_ms;
+            if (still) goto lines_said;
+            said_at = now;
             if (art) mg_artvm_hot_say();
             else hot_say(samples, outside, collecting);
+            mg_artvm_stubs_say();
             /* (The flag stuck-force, with stuck-all and stuck-idle: every thread's stack every 10 s, 40 times, whatever the main thread does.) */
             if (!art) {
                 static int force = -1, forced;
@@ -4074,7 +5300,12 @@ static MG_HOSTCB void hot_main(void *arg)
             slot = -1;
             mg_dvm_thread_starts_say();
             mg_dvm_made_say();
-            meter_census(&P.addr);
+            if (!census_at || now - census_at >= cost_wait(census_took, 100, 10)) {
+                census_at = mg_time_monotonic_ns();
+                meter_census(&P.addr);
+                census_took = mg_time_monotonic_ns() - census_at;
+            }
+        lines_said:
             /* The JIT's caches written when it is time to (dvm/mg_dvm_jit_cache.c). */
             mg_dvm_jit_cache_tick();
             memset(g_hot, 0, sizeof(g_hot));
@@ -4094,7 +5325,7 @@ static MG_HOSTCB void hot_main(void *arg)
                     mg_sleep_ns(1000000000ull);
                     ++seconds;
                     /* (Memory short in the background too: an app the shell keeps running there goes on using it.) */
-                    if (seconds % (memory_look_soon() ? 2u : 10u) == 0) memory_look(mg_time_monotonic_ns());
+                    if (seconds % (memory_look_soon() ? 2u : 10u) == 0 || memory_look_now()) memory_look(mg_time_monotonic_ns());
                     if (seconds % 60 == 0) {
                         mg_dvm_made_say();
                         meter_census(&P.addr);
@@ -4141,7 +5372,10 @@ N(Native_mainStarted)
 {
     mg_cpu_mark(MG_CPU_MAIN);
     /* Under ART its Java frames are ART's to read: ART's sampler of this thread (artvm/mg_artvm.c), whose lines hot_main says. */
-    if (mg_artvm_routed()) mg_artvm_hot_start();
+    if (mg_artvm_routed()) {
+        g_art_main = mg_gthread_self();
+        mg_artvm_hot_start();
+    }
     hot_watch(mg_dvm_self());
 }
 
@@ -4227,7 +5461,13 @@ N(Native_frameMark)
         u64 took = now.wall - M.frame_started;
         meter_window *w[2];
         int i;
-        if (c->args[1].i > 0) mg_cpu_mark(MG_CPU_FIRST_FRAME);
+        if (c->args[1].i > 0) {
+            static bool told;
+            mg_cpu_mark(MG_CPU_FIRST_FRAME);
+            if (!told) mg_artvm_first_frame();
+            told = true;
+            g_frame_drawn = 1;
+        }
         w[0] = &M.window;
         w[1] = &M.run;
         for (i = 0; i < 2; i++) {
@@ -4307,7 +5547,7 @@ static void mount_gms_splits(void)
         J.gms_guest_splits[J.ngms_splits] = mg_sprintf("/system/priv-app/GmsCore/split_%s.apk", name);
         mg_fs_mount(J.gms_guest_splits[J.ngms_splits], paths[i]);
         J.ngms_splits++;
-        if (at + strlen(name) + 3 < sizeof(names)) at += (size_t)snprintf(names + at, sizeof(names) - at, "%s%s", at ? ", " : "", name);
+        if (at + strlen(name) + 3 < sizeof(names)) at += mg_put(names + at, sizeof(names) - at, "%s%s", at ? ", " : "", name);
     }
     if (J.ngms_splits) mg_info("java: Google Play services are in %d APKs, their base and the split%s %s", J.ngms_splits + 1, J.ngms_splits == 1 ? "" : "s", names);
     mg_apk_free_list(paths, n);
@@ -4325,7 +5565,7 @@ static char *other_apk_base(const char *package, bool say)
     mg_stat st;
     if (!apps_package_ok(package)) return NULL;
     path = mg_sprintf("%s/%s/source.txt", J.config->apps_dir, package);
-    text = (char *)mg_file_read_all(path, &size);
+    text = (char *)mg_java_apps_read(path, &size);
     free(path);
     if (!text) return NULL;
     line = (char *)memchr(text, '\n', size);
@@ -4366,6 +5606,15 @@ static char *other_apk_find(const char *package, const char *file, void *user)
  * splits theirs, beside it, under the names Android gives installed splits (split_config.armeabi_v7a.apk), each a mount of
  * its own file wherever the shell keeps it; those with code are on the class path under their names too.
  */
+/* Where the app sees its APK and the splits: their names alone (mount_apk puts them there). */
+static void name_apks(void)
+{
+    int i;
+    /* Each app retains Android's stable base.apk path, regardless of the picked filename. */
+    snprintf(J.guest_apk, sizeof(J.guest_apk), "/data/app/%s-1/base.apk", J.package);
+    for (i = 0; i < J.nsplits; i++) J.guest_splits[i] = mg_sprintf("/data/app/%s-1/split_%s.apk", J.package, J.split_names[i]);
+}
+
 static void mount_apk(void)
 {
     const char *path = J.config->apk_path, *slash = strrchr(path, '/'), *back = strrchr(path, '\\');
@@ -4379,15 +5628,13 @@ static void mount_apk(void)
         if (J.config->gms_splits_dir) mount_gms_splits();
         /* (Their code compiled ahead of time, where an app's compile out of sight made it: artvm/mg_artvm.c, compile_gms.) */
         if (mg_artvm_flagged()) mg_artvm_gms_mount();
+        mg_run_services_scanned(megler_storage_dir(), J.config->gms_apk_path);
     }
     if (J.config->gsf_apk_path && strcmp(J.package, "com.google.android.gsf"))
         mg_fs_mount("/system/priv-app/GoogleServicesFramework/GoogleServicesFramework.apk", J.config->gsf_apk_path);
-    /* Each app retains Android's stable base.apk path, regardless of the picked filename. */
-    snprintf(J.guest_apk, sizeof(J.guest_apk), "%s/base.apk", guest_dir);
     mg_fs_mount(J.guest_apk, path);
     mg_dvm_dex_source_added(J.guest_apk);
     for (i = 0; i < J.nsplits; i++) {
-        J.guest_splits[i] = mg_sprintf("%s/split_%s.apk", guest_dir, J.split_names[i]);
         mg_fs_mount(J.guest_splits[i], J.config->split_apks[i]);
         if (J.split_code[i]) mg_dvm_dex_source_added(J.guest_splits[i]);
         if (J.split_isolated[i]) {
@@ -4455,6 +5702,12 @@ static void mount_host_fonts(void)
  * the second start of an app writes nothing; what an older version had and
  * this one has not is removed. The library that runs is still the APK's,
  * taken from there by the linker (dvm/mg_dvm_jvm.c).
+ *
+ * The folder is there by today's name too, /data/app/<package>-1/lib/<isa>:
+ * what /proc/self/maps, dladdr and dl_iterate_phdr call an app's library
+ * (mg_fs_lib_path), and on Android a path from there opens. A library that
+ * looks itself up in maps and reads its own file -- NetEase's libnesec.so --
+ * got ENOENT.
  */
 static void place_libraries(void)
 {
@@ -4465,6 +5718,10 @@ static void place_libraries(void)
     mg_ld_placed placed;
     int n = 0;
     if (host && mg_path_mkdirs(host)) {
+        char *named = mg_fs_lib_path("", false);
+        named[strlen(named) - 1] = 0;
+        mg_fs_mount(named, host);
+        free(named);
         mg_ld_add_search_dir(host);
         while (n < MG_LD_MAX_APKS && (apks[n] = mg_ld_apk_at(n)) != NULL) n++;
         mg_ld_place_libs(apks, n, abi, host, index, &placed);
@@ -4473,9 +5730,9 @@ static void place_libraries(void)
             char what[400];
             int w = 0;
             what[0] = 0;
-            if (placed.written) w += snprintf(what + w, sizeof(what) - (size_t)w, "%s%d written", w ? ", " : "", placed.written);
-            if (placed.summed) w += snprintf(what + w, sizeof(what) - (size_t)w, "%s%d summed against the APK's", w ? ", " : "", placed.summed);
-            if (placed.failed) w += snprintf(what + w, sizeof(what) - (size_t)w, "%s%d could not be written", w ? ", " : "", placed.failed);
+            if (placed.written) w += (int)mg_put(what + w, sizeof(what) - (size_t)w, "%s%d written", w ? ", " : "", placed.written);
+            if (placed.summed) w += (int)mg_put(what + w, sizeof(what) - (size_t)w, "%s%d summed against the APK's", w ? ", " : "", placed.summed);
+            if (placed.failed) w += (int)mg_put(what + w, sizeof(what) - (size_t)w, "%s%d could not be written", w ? ", " : "", placed.failed);
             if (placed.removed)
                 snprintf(what + w, sizeof(what) - (size_t)w, "%s%d of an older version's, which this one has not, removed: %s", w ? "; " : "", placed.removed,
                          placed.removed_names);
@@ -4493,16 +5750,21 @@ static void place_libraries(void)
 /*
  * Where an exception came from, for a person: the innermost method on its stack trace that is the app's own
  * ("com.example.Main.onCreate"), or, when none of the app's is on it, the innermost of all. Asked of the exception itself
- * (Throwable.getStackTrace), which still has its trace after the framework has logged it. Empty when it has none.
+ * (megler.Thrown.innermost, of its Throwable.getStackTrace), which still has its trace after the framework has logged it.
+ * Empty when it has none. (Its first frames alone: a StackOverflowError's trace is thousands long, and each frame asked
+ * about is an object C holds.)
  */
 static void thrown_in(mg_jobj *e, char *out, size_t n)
 {
-    mg_jvalue trace, cls, method;
+    mg_jvalue trace, cls, method, given[2];
     u32 i;
     int pass;
     out[0] = 0;
     trace.j = 0;
-    if (!e || !mg_dvm_call_virtual(e, "getStackTrace", "()[Ljava/lang/StackTraceElement;", NULL, &trace) || !trace.l) {
+    given[0].j = given[1].j = 0;
+    given[0].l = e;
+    given[1].i = 300;
+    if (!e || !mg_dvm_call_static("megler/Thrown", "innermost", "(Ljava/lang/Throwable;I)[Ljava/lang/StackTraceElement;", given, &trace) || !trace.l) {
         mg_dvm_clear_pending();
         return;
     }
@@ -4639,6 +5901,7 @@ static void apply_profile(void)
         if (mg_dvm_set_static("android/os/Build$VERSION", "SDK_INT", v)) {
             snprintf(level, sizeof(level), "%d", native_level(sdk));
             mg_sysprop_set("ro.build.version.sdk", level);
+            mg_sh_set_sdk(sdk);
             if (native_level(sdk) > sdk)
                 mg_info("java: the app is told it runs on API %d (%s), its native code API %d, the framework's: the app runs on Android API %d "
                         "and later (its minSdkVersion)", sdk, from, native_level(sdk), J.min_sdk);
@@ -4786,14 +6049,17 @@ static void register_natives(void)
     mg_dvm_register(k_native);
     mg_dvm_register(k_absent);
     mg_dvm_register(mg_java_sqlite_natives());
+    mg_dvm_register(mg_java_window_natives());
     mg_dvm_register(mg_java_webview_natives());
     mg_dvm_register(mg_java_audio_natives());
     mg_java_media_set_host(&J.config->codec);
     mg_dvm_register(mg_java_media_natives());
+    mg_dvm_register(mg_java_encode_natives());
     mg_java_camera_set_host(&J.config->camera);
     mg_dvm_register(mg_java_camera_natives());
     mg_java_location_set_host(&J.config->location);
     mg_dvm_register(mg_java_location_natives());
+    mg_dvm_register(mg_java_rs_natives());
     mg_dvm_register(mg_java_sensors_natives());
     mg_dvm_register(mg_java_bluetooth_natives());
     mg_dvm_register(mg_java_nfc_natives());
@@ -4808,6 +6074,9 @@ static void register_natives(void)
     mg_dvm_add_root(&J.clipboard);
     mg_dvm_register(mg_java_gfx_natives());
     mg_dvm_register(mg_java_ndk_natives());
+    mg_dvm_register(mg_java_images_natives());
+    mg_dvm_register(mg_java_nmedia_natives());
+    mg_mic_asks = mic_use;
     /* OpenGL ES and EGL from Java, and the window they are shown in: composed by the shell where it can. (At the surface's
        size as the app starts; the composing follows the views' picture when the surface changes, mg_java_gl_views.) */
     {
@@ -4820,14 +6089,72 @@ static void register_natives(void)
     mg_dvm_register(mg_java_gl_natives());
 }
 
+/* What is pending, thrown and caught by nothing, said in the log and put into the sentence the app's end is told by; nothing is pending after. */
+static mg_jobj *say_uncaught(char *why, size_t size)
+{
+    /*
+     * An exception nothing caught came all the way up the main thread: thrown in an activity's onCreate, a
+     * listener, a message. Android ends the app there as well -- its default handler logs "FATAL EXCEPTION: main",
+     * kills the process and tells the user that the app has stopped -- so there is nothing to carry on with. What is
+     * left to do is to say why, once, in a sentence a person can be shown: the exception, and the method of the
+     * app's that threw it. The whole stack is in the log.
+     */
+    char what[2400], where[300], stack[16000];
+    mg_jobj *thrown = mg_dvm_pending();
+    stack[0] = 0;
+    mg_dvm_pending_stacks(stack, sizeof(stack));
+    if (!mg_dvm_describe_pending(what, sizeof(what))) mg_strlcpy(what, "an exception", sizeof(what));
+    mg_dvm_clear_pending();
+    mg_err("java: the main thread ended with %s", what);
+    {
+        /*
+         * Its stack and its causes', whole, a few frames to a line of the log (which holds 1024 bytes): one thrown
+         * from a layout's view has twenty of the inflater's frames above the app's own, and in one line with the
+         * exception it stopped at "at android.view." (Niagara Launcher's); and what went wrong is the cause's, where
+         * the cause was thrown (XDurak's InstantiationException is an Xposed class's static initializer's).
+         */
+        const char *p = stack;
+        while (*p) {
+            const char *end = p, *cut = NULL;
+            while (*end && end - p < 900) {
+                if (*end == '\n') cut = end;
+                end++;
+            }
+            if (!*end || !cut) cut = end;
+            mg_err("java:\n%.*s", (int)(cut - p), p);
+            p = *cut == '\n' ? cut + 1 : cut;
+        }
+    }
+    thrown_in(thrown, where, sizeof(where));
+    shorten(what);
+    snprintf(why, size, "the app stopped because nothing caught %s%s%s%s, which ends an app on Android too", what, where[0] ? " (in " : "", where, where[0] ? ")" : "");
+    return thrown;
+}
+
+/*
+ * What an app's start needs and nothing of the main thread's, begun on threads of its own while that one is at what is left of the driver's part (megler.AppRunner.ahead): first the manifest, once the APKs are open,
+ * then, once they are where the app sees them, the app's class loader. By a BlackBerry Leap's logs the manifest is 0.13 to 0.17 s of Play Store's start and 0.21 to 0.28 of TikTok Lite's with its 24 splits, and 0.1 to
+ * 0.2 s lie between here and where the main thread asks for it; the phone has two processors.
+ */
+static void begun_ahead(bool mounted)
+{
+    mg_jvalue v;
+    memset(&v, 0, sizeof(v));
+    v.i = mounted;
+    if (!mg_dvm_call_static("megler/AppRunner", "ahead", "(Z)V", &v, NULL)) mg_dvm_clear_pending();
+}
+
 static MG_HOSTCB void main_thread(void *arg)
 {
     char *framework = mg_sprintf("%s/framework/megler-framework.dex", J.root), *res = mg_sprintf("%s/framework/framework-res.apk", J.root);
-    char why[1600], stack[8000];
+    char why[1600];
     mg_jvalue args[2];
     int i;
     (void)arg;
     g_java_started_ns = mg_time_monotonic_ns();
+    /* (Its stack of 4 MB committed as it grows too, its top megabyte first: the most any app's main thread was seen to use is some tens of KB. It
+       wakes too often, for its looks, to give anything back as it waits: mg_thread_stack_rest.) */
+    if (mg_pthread_stack_lazy()) mg_thread_stack_lazy((size_t)1 << 20);
     /*
      * Android's main thread is one of the app's own: libcore's native libraries run on it. And the app in front has its UI
      * thread at nice -10 (ActivityManagerService's TOP_APP_PRIORITY_BOOST, Android 9), above the app's other threads at 0:
@@ -4838,6 +6165,9 @@ static MG_HOSTCB void main_thread(void *arg)
     mg_gthread_set_ui(mg_gthread_self());
     mg_gthread_set_nice(mg_gthread_self(), -10);
     jit_cache_dirs();
+    /* (A process that only compiles the app's code gets no further than the first question to ART. The libraries put in their folder here are there for the
+       app's first start, and an APK's compressed ones for the look through them ahead of it, mg_ld_records_ahead.) */
+    if (mg_compile_only()) place_libraries();
     /* (Before either runtime starts: under ART they go to its class linker as it is made, artvm/mg_artvm.c.) */
     mg_flags_each("string-swap-", string_swap_flag, NULL);
     /* The app's compatibility profile, if it has one and the phone needs it (mg_java_compat.c); not where the process only
@@ -4902,6 +6232,7 @@ static MG_HOSTCB void main_thread(void *arg)
             }
 #endif
             mg_sysprop_set("ro.build.version.sdk", level);
+            mg_sh_set_sdk((int)sdk.i);
         } else {
             mg_dvm_clear_pending();
         }
@@ -4919,6 +6250,11 @@ static MG_HOSTCB void main_thread(void *arg)
         }
         /* The app's profile (the flag sdk-<N>, props.txt), over what the framework says of itself: docs/ANDROID.md. */
         apply_profile();
+        name_apks();
+        open_apk(0, J.config->apk_path);
+        open_apk(1, res);
+        for (i = 0; i < J.nsplits; i++) open_apk(FIRST_SPLIT_APK + i, J.config->split_apks[i]);
+        if (natives_registered) begun_ahead(false);
         /*
          * A feature split's code joins the app's class path after the base's, as its class loader has it on Android -- but for
          * an app with android:isolatedSplits, whose base loader has none of its feature splits: each of those is loaded by a
@@ -4927,11 +6263,9 @@ static MG_HOSTCB void main_thread(void *arg)
          */
         for (i = 0; i < J.nsplits; i++) J.split_code[i] = !J.split_isolated[i] && mg_dvm_add_apk(J.config->split_apks[i]) > 0;
         mount_apk();
+        if (natives_registered) begun_ahead(true);
         mount_host_fonts();
         place_libraries();
-        open_apk(0, J.config->apk_path);
-        open_apk(1, res);
-        for (i = 0; i < J.nsplits; i++) open_apk(FIRST_SPLIT_APK + i, J.config->split_apks[i]);
         if (!J.apk_open[1]) mg_info("java: no framework-res.apk in the Android root: the platform's own resources (themes, widgets' pictures) are not there");
         if (!natives_registered) register_natives();
         memset(args, 0, sizeof(args));
@@ -4940,42 +6274,21 @@ static MG_HOSTCB void main_thread(void *arg)
         mg_info("java: starting %s%s%s", J.activity, J.application[0] ? " in " : "", J.application);
         mg_cpu_mark(MG_CPU_NATIVES);
         if (!mg_dvm_call_static("megler/AppRunner", "run", "(Ljava/lang/String;Ljava/lang/String;)V", args, NULL)) {
-            /*
-             * An exception nothing caught came all the way up the main thread: thrown in an activity's onCreate, a
-             * listener, a message. Android ends the app there as well -- its default handler logs "FATAL EXCEPTION: main",
-             * kills the process and tells the user that the app has stopped -- so there is nothing to carry on with. What is
-             * left to do is to say why, once, in a sentence a person can be shown: the exception, and the method of the
-             * app's that threw it. The whole stack is in the log.
-             */
-            char what[2400], where[300];
-            mg_jobj *thrown = mg_dvm_pending();
-            stack[0] = 0;
-            mg_dvm_pending_stacks(stack, sizeof(stack));
-            if (!mg_dvm_describe_pending(what, sizeof(what))) mg_strlcpy(what, "an exception", sizeof(what));
-            mg_dvm_clear_pending();
-            mg_err("java: the main thread ended with %s", what);
-            {
-                /*
-                 * Its stack and its causes', whole, a few frames to a line of the log (which holds 1024 bytes): one thrown
-                 * from a layout's view has twenty of the inflater's frames above the app's own, and in one line with the
-                 * exception it stopped at "at android.view." (Niagara Launcher's); and what went wrong is the cause's, where
-                 * the cause was thrown (XDurak's InstantiationException is an Xposed class's static initializer's).
-                 */
-                const char *p = stack;
-                while (*p) {
-                    const char *end = p, *cut = NULL;
-                    while (*end && end - p < 900) {
-                        if (*end == '\n') cut = end;
-                        end++;
-                    }
-                    if (!*end || !cut) cut = end;
-                    mg_err("java:\n%.*s", (int)(cut - p), p);
-                    p = *cut == '\n' ? cut + 1 : cut;
+            mg_jvalue threw, last;
+            threw.l = say_uncaught(why, sizeof(why));
+            /* And the app's own handler of such, as on Android (megler.AppRunner.uncaughtOnMain), which may end the process for it, or go on. */
+            last.l = NULL;
+            mg_strlcpy(J.dying, why, sizeof(J.dying));
+            mg_run_dying(why);
+            if (threw.l && mg_dvm_call_static("megler/AppRunner", "uncaughtOnMain", "(Ljava/lang/Throwable;)Ljava/lang/Throwable;", &threw, &last) && last.l != threw.l) {
+                why[0] = 0;
+                if (last.l) {
+                    mg_dvm_throw_object(last.l);
+                    say_uncaught(why, sizeof(why));
                 }
             }
-            thrown_in(thrown, where, sizeof(where));
-            shorten(what);
-            snprintf(why, sizeof(why), "the app stopped because nothing caught %s%s%s%s, which ends an app on Android too", what, where[0] ? " (in " : "", where, where[0] ? ")" : "");
+            mg_dvm_clear_pending();
+            mg_run_dying(NULL);
         }
         /* The last frame handed to the render thread shown before the app is said to have ended. */
         mg_java_gfx_frames_wait();
@@ -4994,6 +6307,12 @@ static MG_HOSTCB void main_thread(void *arg)
     if (why[0]) mg_run_set_error("%s", why);
     if (why[0]) mg_run_ended(-1, why);
     else mg_run_ended(0, J.stop ? mg_run_stopped_reason() : NULL);
+    /*
+     * To be started again (megler_restart_asked), though no code of the app's has ended the process: its last page went, or an exception nothing caught, as it came back on the page it was on
+     * (megler.KeptTask). The process ends here as it does after an exit (mg_libc_misc.c) and a fault (mg_run.c): the next one waits for it to be gone. It stood, and on an HP Elite x3 Megler waited its
+     * 20 seconds for it and then opened the package of a process that was still there, whose run was over: Facebook did not come again.
+     */
+    if (mg_run_restart_wanted() && !mg_guest_exit_stays) mg_host_exit_now(0);
 }
 
 void mg_java_suspending(void) { mg_dvm_jit_cache_save_new("as the app was suspended"); }
@@ -5047,6 +6366,35 @@ static bool test_base_wanted(const mg_apk_info *info)
     return false;
 }
 
+static void ram_files_flag(const char *rest, void *user)
+{
+    long mb = strtol(rest, NULL, 10);
+    if (mb >= 0 && mb <= 1024) *(int *)user = (int)mb;
+}
+
+/*
+ * What an app run from this Android root needs of it begun, once for a root: its files are asked about from there; those of them kept in memory
+ * between the runs of apps found, where the host does that (mg_host.h: 200 MB of them at most; the flag ram-files-<MB> says another
+ * number, 0 none); ART or Megler's VM chosen, by whether the root has ART and the flags (artvm/mg_artvm.c), and ART's code on its way
+ * to its place. The shell may have it done while it makes its window (megler_android_root_ahead); else the app's start does.
+ */
+static void root_begin(const char *root)
+{
+    static char *begun;
+    int mb = 200;
+    if (!root || !root[0] || (begun && !strcmp(begun, root))) return;
+    free(begun);
+    begun = mg_strdup(root);
+    if (!mg_flag("whole-paths")) mg_path_add_root(root);
+    mg_path_lasting(root);
+    if (!mg_flag("no-known-folders")) mg_path_known(root, 0);
+    mg_flags_each("ram-files-", ram_files_flag, &mb);
+    mg_ram_files_root(root, (u32)mb);
+    mg_artvm_set_root(root);
+}
+
+void megler_android_root_ahead(const char *android_root) { root_begin(android_root); }
+
 static bool java_start(const megler_run_config *config, const mg_apk_info *info)
 {
     mg_stat st;
@@ -5055,11 +6403,12 @@ static bool java_start(const megler_run_config *config, const mg_apk_info *info)
     memset(&J, 0, sizeof(J));
     mg_lock_init(&J.lock);
     J.lock.name = "the main loop's lock (input, APKs)";
+    g_frame_drawn = 0;
     J.config = config;
     mg_process_exit_hook = process_exited;
+    mg_process_loading_left_hook = process_loading_left;
     J.root = config->android_root && config->android_root[0] ? mg_strdup(config->android_root) : mg_sprintf("%s/android", megler_package_dir());
-    /* ART or Megler's VM, by whether this root has ART and the flags (artvm/mg_artvm.c). */
-    mg_artvm_set_root(J.root);
+    root_begin(J.root);
     mg_strlcpy(J.activity, info->activity, sizeof(J.activity));
     mg_strlcpy(J.application, info->application, sizeof(J.application));
     mg_strlcpy(J.package, info->package, sizeof(J.package));
@@ -5084,17 +6433,7 @@ static bool java_start(const megler_run_config *config, const mg_apk_info *info)
     if (config->gms_apk_path && strcmp(J.package, "com.google.android.gms") && strcmp(J.package, gms_package()))
         mg_artvm_note_gms(config->gms_apk_path, config->gms_splits_dir);
     if (config->gsf_apk_path && strcmp(J.package, "com.google.android.gsf")) mg_artvm_note_gsf(config->gsf_apk_path);
-    /* The battery the app starts with is not news to it; what it becomes afterwards is (battery_news). */
-    J.battery_changes = mg_battery_changes();
-    mg_battery_read(&J.battery);
-    /* And the network likewise (network_news). */
-    J.network_changes = mg_network_changes();
-    mg_network_read(&J.network);
-    /* And the sound's output (audio_output_news). */
-    J.audio_output_changes = mg_audio_output_changes();
-    mg_audio_output_read(&J.audio_output);
-    /* And Windows' volume (media_volume_news): the app reads it as it is when it first asks (Native.mediaVolume). */
-    J.media_volume_changes = mg_media_volume_changes();
+    no_news_yet();
     probe = mg_sprintf("%s/framework/core-oj.dex", J.root);
     if (!mg_path_stat(probe, &st, NULL)) {
         mg_run_set_error("this app is Java, and the files to run Java (Android's libcore and the framework) are not in %s", J.root);
@@ -5113,13 +6452,7 @@ static bool java_start(const megler_run_config *config, const mg_apk_info *info)
      */
     if (!mg_run_active()) mg_run_surface_start(config->width, config->height, config->density_dpi, config->rotation);
     J.orientation = -2;
-    {
-        mg_surface sf;
-        mg_run_surface(&sf);
-        J.surface_seq = sf.seq;
-        /* The device as the NDK describes it to the app's native code (AConfiguration): this surface. */
-        mg_configuration_set(sf.width, sf.height, sf.density_dpi > 0 ? sf.density_dpi : 160);
-    }
+    surface_first();
     /* A stack the size Android gives an app's main thread would be 8 MB; bytecode's frames are not on it, and 4 is room for libcore's native code. */
     J.main = mg_thread_start(main_thread, NULL, 4u << 20, "android-main");
     return J.main != NULL;
@@ -5145,6 +6478,7 @@ static void push_event(int phase, int id, i32 x, i32 y)
     J.events[4 * J.nevents + 3] = y;
     J.nevents++;
     mg_lock_release(&J.lock);
+    main_wake();
 }
 
 /*
@@ -5173,8 +6507,15 @@ static void trace_touch(int phase, int pointer_id, float x, float y)
 
 static void java_touch(int phase, int pointer_id, float x, float y)
 {
+    static volatile i32 early;               /* the fingers put down before the app's first frame, a bit each */
+    const i32 finger = (i32)(1u << (pointer_id & 31));
     if (phase < EV_DOWN || phase > EV_CANCEL) return;
     trace_touch(phase, pointer_id, x, y);
+    if (phase == EV_DOWN) early = g_frame_drawn ? early & ~finger : early | finger;
+    if (early & finger) {
+        if (phase == EV_DOWN) mg_note_once("java: a touch before the app's first frame is not given to it, as on Android");
+        return;
+    }
     /* A finger on the app: a Back after it is the app's again, whatever it said of going to the back before. */
     if (phase == EV_DOWN && B.ready == 2 && B.late_ns) {
         mg_lock_acquire(&B.lock);
@@ -5309,6 +6650,26 @@ static void push_phone(char *item, const char *what)
     else free(item);
 }
 
+bool mg_java_notified(const char *key, int what, const char *reply)
+{
+    char *item;
+    bool queued = false;
+    if (!java_runs()) {
+        mg_info("java: a notification was answered (%d) while no Java app runs", what);
+        return false;
+    }
+    item = mg_sprintf("%s\n%d\n%s", key ? key : "", what, reply ? reply : "");
+    mg_lock_acquire(&J.lock);
+    if (J.nnotified < MAX_NOTIFIED) {
+        J.notified[J.nnotified++] = item;
+        queued = true;
+    }
+    mg_lock_release(&J.lock);
+    if (queued) push_event(EV_NOTIFIED, 0, 0, 0);
+    else free(item);
+    return queued;
+}
+
 /* A line of an item may not hold the line end that ends it. */
 static char *one_line(const char *s)
 {
@@ -5352,8 +6713,8 @@ void mg_java_picked(unsigned id, int status, int count, const char *const *names
     mg_lock_release(&J.lock);
     item = mg_sprintf("%u\n%d\n", id, status);
     exts = mg_strdup("");
-    if (folder && count > 0) {
-        /* A folder's path under /sdcard (MEGLER_PICK_FOLDER): one, relative, with no part that leaves the storage; said as "a folder". */
+    if (folder && count == 1) {
+        /* A path under /sdcard (MEGLER_PICK_FOLDER's, MEGLER_PICK_SAVE's in a link): one, relative, with no part that leaves the storage; said as "a place". */
         const char *path = names[0];
         bool fine = path && path[0] && path[0] != '/' && !strchr(path, '\\') && !strchr(path, '\n') && !strstr(path, "..");
         if (fine) {
@@ -5383,7 +6744,7 @@ void mg_java_picked(unsigned id, int status, int count, const char *const *names
         item = mg_sprintf("%u\n%d\n", id, MEGLER_PICK_FAILED);
         status = MEGLER_PICK_FAILED;
     }
-    if (status == MEGLER_PICK_OK) snprintf(files, sizeof(files), folder ? "a folder" : "%d file%s: ", kept, kept == 1 ? "" : "s");
+    if (status == MEGLER_PICK_OK) snprintf(files, sizeof(files), folder ? "a place" : "%d file%s: ", kept, kept == 1 ? "" : "s");
     if (!java_runs()) {
         mg_info("java: the phone's answer to request %u came while no Java app runs: dropped", id);
         free(item);
@@ -5436,6 +6797,12 @@ void mg_java_set_theme(uint32_t accent_argb, bool night)
     mg_atomic_xchg(&g_theme_night, night ? 1 : 0);
 }
 
+void mg_java_set_radio_version(const char *version)
+{
+    snprintf(g_radio_version, sizeof(g_radio_version), "%s", version && version[0] ? version : "");
+    if (g_radio_version[0]) mg_sysprop_set("gsm.version.baseband", g_radio_version);
+}
+
 void mg_java_set_insets(int left, int top, int right, int bottom)
 {
     int in[4], i;
@@ -5458,22 +6825,30 @@ static void java_stop(void)
 {
     /* Before the main loop runs there is nobody to ask. */
     mg_atomic_cas(&J.stop, 0, 1);
+    main_wake();
 }
 
-static int java_back(unsigned quiet_ms, unsigned max_ms)
+/* The surface is another (mg_run_set_surface): the main loop looks at it at once (surface_news). */
+static void java_resize(void) { main_wake(); }
+
+static int java_back(unsigned quiet_ms, unsigned max_ms, unsigned by_ms, void (*answered)(int verdict, void *user), void *user)
 {
-    const u64 ms = 1000000ull, start = mg_time_monotonic_ns();
+    const u64 ms = 1000000ull, start = mg_time_monotonic_ns(), tell_by = start + (u64)by_ms * ms;
     u64 quiet_from = 0;
     int verdict = MEGLER_BACK_TAKEN;
-    bool answered;
+    bool got_answer, told = !answered;
     u32 seq;
-    if (!java_runs()) return MEGLER_BACK_TAKEN;
+    if (!java_runs()) {
+        if (answered) answered(MEGLER_BACK_TAKEN, user);
+        return MEGLER_BACK_TAKEN;
+    }
     back_init();
     mg_lock_acquire(&B.lock);
     if (B.late_ns && start - B.late_ns < 5000 * ms) {
         B.late_ns = 0;
         mg_lock_release(&B.lock);
         mg_info("java: Back after the app went to the back by itself: the system's, not the app's");
+        if (answered) answered(MEGLER_BACK_LEAVE, user);
         return MEGLER_BACK_LEAVE;
     }
     B.late_ns = 0;
@@ -5504,15 +6879,39 @@ static int java_back(unsigned quiet_ms, unsigned max_ms)
         }
         /* No answer in time, or nothing more within quiet_ms of a quiet one: the app's. */
         if (now >= until) break;
+        /* (Whoever has to say by then whose the key is hears that it is the app's: it is slow, or said nothing new yet and may leave a moment
+           later, as one whose Back goes on to JavaScript or Dart. The shell's own call, not under the lock the main thread answers by.) */
+        if (!told && now >= tell_by) {
+            told = true;
+            mg_lock_release(&B.lock);
+            answered(MEGLER_BACK_TAKEN, user);
+            mg_lock_acquire(&B.lock);
+            continue;
+        }
+        if (!told && tell_by < until) until = tell_by;
         mg_cond_wait_ns(&B.cond, &B.lock, until - now);
     }
-    answered = B.answered == seq;
+    got_answer = B.answered == seq;
     B.waiting = false;
     mg_lock_release(&B.lock);
+    if (!told) answered(verdict, user);
     mg_info("java: Back: %s, in %u ms", verdict == MEGLER_BACK_LEAVE ? "the app went to the back" : verdict == MEGLER_BACK_ENDED ? "the app ended its last activity"
-            : quiet_from ? "the app showed nothing new" : answered ? "the app took it" : "no answer in time", (unsigned)((mg_time_monotonic_ns() - start) / ms));
+            : quiet_from ? "the app showed nothing new" : got_answer ? "the app took it" : "no answer in time", (unsigned)((mg_time_monotonic_ns() - start) / ms));
+    /*
+     * Two of them left without an answer, one after the other: the app stands still, and its user wants out of it. Where each of its threads is then, said once a run, as ui-stacks-<n> has it said:
+     * a log sent of it says what the main thread waits for otherwise, and not who has it (Bilibili International on an ARM64 PC, GitHub issue #4: a mutex of the app's own).
+     */
+    if (verdict == MEGLER_BACK_TAKEN && !quiet_from && !got_answer) {
+        if (++B.unanswered >= 2 && !B.stood) {
+            B.stood = true;
+            mg_info("java: Back found no answer twice, one after the other: where every thread of the app is now");
+            mg_bionic_stacks_now();
+        }
+    } else {
+        B.unanswered = 0;
+    }
     return verdict;
 }
 
-const mg_driver mg_driver_java = { "java", java_start, java_touch, java_key, java_set_paused, NULL, java_stop, java_back, NULL, java_key_meta, java_mouse,
+const mg_driver mg_driver_java = { "java", java_start, java_touch, java_key, java_set_paused, NULL, java_stop, java_back, java_resize, java_key_meta, java_mouse,
                                     java_device_key, java_gamepad_axes, java_devices_changed };

@@ -101,6 +101,9 @@ final class InputEvents {
         KeyEvent a = new KeyEvent(1L, 2L, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_A, 0, KeyEvent.META_CAPS_LOCK_ON);
         check(bad, a.getUnicodeChar() == 'A' && a.getDisplayLabel() == 'A' && a.isCapsLockOn(), "Caps Lock A");
         check(bad, new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_SLASH).getUnicodeChar(KeyEvent.META_SHIFT_ON) == '?', "Shift+/");
+        KeyEvent z = new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_Z);
+        check(bad, z.getUnicodeChar(KeyEvent.META_CTRL_ON) == 0 && z.getUnicodeChar(KeyEvent.META_ALT_LEFT_ON) == 0 && z.getUnicodeChar(KeyEvent.META_META_ON) == 0
+              && ctrl.getUnicodeChar() == 0 && ctrl.getUnicodeChar(0) == 'c', "Ctrl, Alt or Meta held: nothing typed");
         check(bad, "KEYCODE_BUTTON_A".equals(KeyEvent.keyCodeToString(KeyEvent.KEYCODE_BUTTON_A)) && KeyEvent.keyCodeFromString("BUTTON_A") == KeyEvent.KEYCODE_BUTTON_A,
               "key names: " + KeyEvent.keyCodeToString(KeyEvent.KEYCODE_BUTTON_A));
         Object metaNames = KeyEvent.class.getMethod("metaStateToString", int.class).invoke(null, KeyEvent.META_SHIFT_ON | KeyEvent.META_CTRL_ON);
@@ -120,7 +123,7 @@ final class InputEvents {
         return bad.toString();
     }
 
-    static String devices() {
+    static String devices() throws Exception {
         StringBuilder bad = new StringBuilder();
         java.util.List<Integer> ids = new java.util.ArrayList<>();
         for (int id : InputDevice.getDeviceIds()) ids.add(id);
@@ -131,6 +134,12 @@ final class InputEvents {
         InputDevice t = InputDevice.getDevice(1);
         check(bad, t != null && t.supportsSource(InputDevice.SOURCE_TOUCHSCREEN) && t.getMotionRange(MotionEvent.AXIS_X) != null, "the touch screen");
         check(bad, InputDevice.getDevice(0) == null, "a device 0");
+        // Each has a manager of its vibrators (API 31), one without a vibrator too, which then names none: Chromium asks a gamepad's without a look for null.
+        for (int id : ids) {
+            Object m = InputDevice.class.getMethod("getVibratorManager").invoke(InputDevice.getDevice(id));
+            int[] some = m == null ? null : (int[]) Class.forName("android.os.VibratorManager").getMethod("getVibratorIds").invoke(m);
+            check(bad, some != null && some.length > 0 == InputDevice.getDevice(id).getVibrator().hasVibrator(), "the vibrators of the device " + id);
+        }
         return bad.toString();
     }
 }

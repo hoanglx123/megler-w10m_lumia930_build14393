@@ -9,12 +9,19 @@
 
 #include "megler.h"
 
+#include <winrt/Windows.Devices.Power.h>
 #include <winrt/Windows.Globalization.h>
 #include <winrt/Windows.Networking.Connectivity.h>
 #include <winrt/Windows.System.Power.h>
 #include <winrt/Windows.System.UserProfile.h>
 
+#include <chrono>
 #include <climits>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <system_error>
+#include <thread>
 
 namespace megler::app::phoneState {
 namespace {
@@ -28,8 +35,13 @@ constexpr int statusUnknown = 1, statusCharging = 2, statusDischarging = 3, stat
 constexpr int pluggedNone = 0, pluggedMains = 1, pluggedUsb = 2;
 
 std::mutex gMutex;
-bool gTold = false;
 std::string gLast; // the battery as the core was last told, in the log's words
+struct Measured {
+    bool rateKnown = false;
+    int rate = 0, left = 0, full = 0, design = 0; // milliwatts, milliwatt-hours; 0: the phone does not say
+    bool operator==(const Measured& o) const { return rateKnown == o.rateKnown && rate == o.rate && left == o.left && full == o.full && design == o.design; }
+};
+Measured gMeasured; // and what the phone measured of it
 std::string gLastCellular; // and the SIM
 
 // The SIM, from the cellular connection profile Windows keeps for it (Windows.Networking.Connectivity): the home
@@ -72,6 +84,25 @@ void tellCellular() {
     shellLog::write("phone: " + line);
 }
 
+/// What the phone measures of its battery (Windows.Devices.Power's report): every number is one the phone may not have.
+Measured measured(BatteryStatus status) {
+    Measured m;
+    try {
+        const auto report = winrt::Windows::Devices::Power::Battery::AggregateBattery().GetReport();
+        const auto amount = [](const winrt::Windows::Foundation::IReference<int32_t>& v) { return v && v.Value() > 0 ? v.Value() : 0; };
+        m.left = amount(report.RemainingCapacityInMilliwattHours());
+        m.full = amount(report.FullChargeCapacityInMilliwattHours());
+        m.design = amount(report.DesignCapacityInMilliwattHours());
+        if (const auto rate = report.ChargeRateInMilliwatts()) {
+            // (A phone that runs on its battery takes something out of it: a zero then is no measurement.)
+            m.rate = rate.Value();
+            m.rateKnown = m.rate != 0 || status != BatteryStatus::Discharging;
+        }
+    } catch (const winrt::hresult_error&) {
+    }
+    return m;
+}
+
 void tellBattery() {
     try {
         const BatteryStatus status = PowerManager::BatteryStatus();
@@ -88,6 +119,12 @@ void tellBattery() {
                                                             : statusUnknown;
         now.voltage_mv = 0;
         now.temperature = INT_MIN;
+        const Measured is = measured(status);
+        now.rate_known = is.rateKnown;
+        now.rate_mw = is.rate;
+        now.remaining_mwh = is.left;
+        now.full_mwh = is.full;
+        now.design_mwh = is.design;
         const std::string line = format("%d %%, %s, %s", now.level,
                                         now.status == statusCharging      ? "charging"
                                         : now.status == statusDischarging ? "discharging"
@@ -95,13 +132,20 @@ void tellBattery() {
                                         : now.status == statusNotCharging ? "not charging"
                                                                           : "state unknown",
                                         now.plugged == pluggedNone ? "on battery" : now.plugged == pluggedMains ? "plugged in" : "plugged in, weakly");
+        bool said;
         {
             std::lock_guard<std::mutex> lock(gMutex);
-            if (line == gLast) return;
+            said = line == gLast;
+            if (said && is == gMeasured) return;
             gLast = line;
+            gMeasured = is;
         }
         megler_set_battery(&now);
-        shellLog::write("phone: the battery is at " + line);
+        // (What is measured changes by the second: it is in the log where the rest has changed.)
+        if (said) return;
+        const auto number = [](int v, const char* unit) { return v ? format("%d %s", v, unit) : std::string("not said"); };
+        shellLog::write("phone: the battery is at " + line + "; measured: in it " + number(is.left, "mWh") + ", full " + number(is.full, "mWh") + ", new " + number(is.design, "mWh") + ", rate " +
+                        (is.rateKnown ? format("%d mW", is.rate) : std::string("not said")));
     } catch (const winrt::hresult_error& e) {
         std::lock_guard<std::mutex> lock(gMutex);
         if (gLast == "?") return;
@@ -212,14 +256,13 @@ void tellTheme() {
     shellLog::write(format("phone: the accent colour is #%06X and apps are told the theme is %s", unsigned(a & 0xFFFFFF), night ? "dark" : "light"));
 }
 
-void tell() {
-    tellLocale();
-    tellTheme();
-    {
-        std::lock_guard<std::mutex> lock(gMutex);
-        if (gTold) return;
-        gTold = true;
-    }
+namespace {
+
+std::once_flag gAsked;
+std::shared_future<void> gAnswered;
+
+void askWindows() {
+    const auto began = std::chrono::steady_clock::now();
     try {
         const std::string zone = narrow(std::wstring(winrt::Windows::Globalization::Calendar().GetTimeZone()));
         megler_set_timezone(zone.c_str());
@@ -241,9 +284,61 @@ void tell() {
         PowerManager::RemainingChargePercentChanged([](auto&&, auto&&) { tellBattery(); });
         PowerManager::BatteryStatusChanged([](auto&&, auto&&) { tellBattery(); });
         PowerManager::PowerSupplyStatusChanged([](auto&&, auto&&) { tellBattery(); });
+        // (Kept for good: the event is this object's.)
+        static const auto battery = winrt::Windows::Devices::Power::Battery::AggregateBattery();
+        battery.ReportUpdated([](auto&&, auto&&) { tellBattery(); });
     } catch (const winrt::hresult_error& e) {
         shellLog::write(format("phone: no word of the battery's changes (0x%08X): an app is told how it was at its start", unsigned(e.code())));
     }
+    shellLog::write(format("phone: asked of Windows in %.0f ms", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count()));
+}
+
+} // namespace
+
+void lookAtBattery() { tellBattery(); }
+
+void prepare() {
+    std::call_once(gAsked, [] {
+        const auto answered = std::make_shared<std::promise<void>>();
+        gAnswered = answered->get_future().share();
+        const auto ask = [answered] {
+            try {
+                askWindows();
+            } catch (const std::exception& e) {
+                shellLog::write(std::string("phone: what it is could not all be asked: ") + e.what());
+            } catch (...) {
+                shellLog::write("phone: what it is could not all be asked");
+            }
+            answered->set_value();
+        };
+        try {
+            std::thread([ask] {
+                try {
+                    winrt::init_apartment(winrt::apartment_type::multi_threaded);
+                } catch (...) {
+                }
+                ask();
+            }).detach();
+        } catch (const std::system_error&) {
+            ask(); // (no thread to be had: here)
+        }
+    });
+}
+
+void tellAtOnce() {
+    tellLocale();
+    tellTheme();
+    prepare();
+}
+
+void await() {
+    prepare();
+    gAnswered.wait();
+}
+
+void tell() {
+    tellAtOnce();
+    await();
 }
 
 } // namespace megler::app::phoneState

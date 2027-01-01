@@ -16,16 +16,18 @@ public final class BitmapRegionDecoder {
     private byte[] mFile;                   // null once recycled
     private final int mWidth, mHeight;
     private final String mMime;
+    private final boolean mAlpha;
     private final Object mLock = new Object();
 
     /* (The bytes are this decoder's own from now on.) */
     private BitmapRegionDecoder(byte[] file) throws IOException {
-        int[] wh = new int[2];
+        int[] wh = { 0, 0, 1 };             // width, height, whether it has alpha
         if (readsPartsOf(file)) megler.Gfx.bmDecode(file, 0, file.length, 1, wh, true);
         if (wh[0] <= 0 || wh[1] <= 0) throw new IOException("Image format not supported");
         mFile = file;
         mWidth = wh[0];
         mHeight = wh[1];
+        mAlpha = wh[2] != 0;
         mMime = isHeif(file) ? "image/heif" : BitmapFactory.mime(file, 0);
     }
     private static boolean isHeif(byte[] d) { return d.length > 12 && d[4] == 'f' && d[5] == 't' && d[6] == 'y' && d[7] == 'p'; }
@@ -33,7 +35,7 @@ public final class BitmapRegionDecoder {
     private static boolean readsPartsOf(byte[] d) {
         if (d.length <= 12) return false;
         String mime = BitmapFactory.mime(d, 0);
-        return isHeif(d) || !"image/gif".equals(mime) && !("image/png".equals(mime) && (d[0] & 255) != 0x89);
+        return isHeif(d) || "image/png".equals(mime) || "image/jpeg".equals(mime) || "image/webp".equals(mime);
     }
 
     public static BitmapRegionDecoder newInstance(byte[] data, int offset, int length) throws IOException { return newInstance(data, offset, length, false); }
@@ -84,9 +86,11 @@ public final class BitmapRegionDecoder {
             int wide = w + x + (rect.right - right) / sample, high = h + y + (rect.bottom - bottom) / sample;
             long n = megler.Gfx.bmDecodePart(mFile, 0, mFile.length, new int[] { left, top, right, bottom, w, h, x, y, wide, high });
             if (n == 0) return null;
-            Bitmap.Config config = BitmapFactory.configOf(o, mMime);
+            Bitmap.Config config = BitmapFactory.configOf(o, mAlpha);
             Bitmap b = new Bitmap(n, wide, high, config, reuse != null || (o != null && o.inMutable));
-            if (config == Bitmap.Config.RGB_565) b.setHasAlpha(false);
+            b.setHasAlpha(mAlpha);
+            // (What lies outside a picture without alpha is black.)
+            if (!mAlpha && (wide != w || high != h)) megler.Gfx.bmOpaque(n);
             if (reuse != null) {
                 if (b.getByteCount() <= reuse.getAllocationByteCount()) reuse.meglerTakeOver(b);
                 else {

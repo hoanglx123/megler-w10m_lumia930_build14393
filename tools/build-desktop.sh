@@ -68,6 +68,8 @@ XBOX_BUILD="${MEGLER_APPX_XBOX:-0}"
 [ "$XBOX_BUILD" = 1 ] && OUT="$ROOT/build/desktop-xbox-$ARCH"
 mkdir -p "$OUT/elf" "$OUT/coff" "$OUT/app/coff"
 cd "$ROOT"
+# What the shell calls of the core's is given to it (MEGLER_API): seen here for the tests' program too, which links no shell.
+python tools/shell-calls.py || { echo "the shell of a PC's package would not link (above)" >&2; exit 1; }
 # (clang.exe is handed the ELF's paths as msys writes them, /c/...: tools/build-appx.sh, which calls this, has turned
 # msys's conversion of them off for its own tools. Megler.exe's half turns it off again below.)
 unset MSYS2_ARG_CONV_EXCL
@@ -80,7 +82,7 @@ OPT=()
 [ -f build/webp/src/dec/webp_dec.c ] && OPT+=(-DMG_HAVE_WEBP=1 -Ibuild/webp)
 ELF_FLAGS=(--target=$TRIPLE "--sysroot=$SYSROOT" -std=gnu11 -O2 -g -fPIC -fvisibility=hidden -femulated-tls
   -fno-stack-protector -fstack-clash-protection -fno-omit-frame-pointer -ffunction-sections -fdata-sections
-  -D_GNU_SOURCE -DMG_CORE_ELF=1 -Icore/third_party/zlib -Icore/third_party/libxaac "${OPT[@]}"
+  -D_GNU_SOURCE -DMG_CORE_ELF=1 -Icore/third_party/zlib -Icore/third_party/libxaac -Icore/third_party/libvpx "${OPT[@]}"
   -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers -Werror=incompatible-function-pointer-types
   -Werror=implicit-function-declaration -Werror=int-conversion)
 # (ARM64: x18 is Windows' own, the thread's TEB, and the core's code must never touch it; Android's code does not either.)
@@ -165,12 +167,17 @@ export MSYS2_ARG_CONV_EXCL="*"
 # mg_kmt_probe.c, the flag mesa-probe's, which Windows 10 Mobile's ARM64 package runs on the phone's Adreno; and
 # mg_tpm_probe.c, the Probe's TPM step, which megler_probe calls; and mg_host_fork_win32.c, fork's copy of the process.)
 HOST_SRCS=(core/src/host/mg_host_win32.c core/src/host/mg_host_fork_win32.c core/src/host/mg_host_common.c core/src/host/mg_host_frame.c core/src/host/win32/mg_core_loader.c
-           core/src/host/win32/mg_crt_bridge.c core/src/host/win32/mg_host_base.c core/src/host/mg_kmt_trace.c
+           core/src/host/win32/mg_crt_bridge.c core/src/host/win32/mg_host_base.c core/src/host/win32/mg_tests_ask.c core/src/host/mg_kmt_trace.c
            core/src/host/mg_kmt_probe.c core/src/host/mg_tpm_probe.c "${GLUE#"$ROOT/"}")
 [ "$WHAT" = tests ] && HOST_SRCS+=(core/src/host/win32/mg_desktop_tests.c)
+# (MEGLER_TESTS_SHELL=1: the shell's own drawing in the test program, Direct2D and DirectWrite, which MG_TEST_DRAWN_BY=shell has a Java app of
+# the tests drawn by, and its decoders, which MG_TEST_DECODED_BY=shell has its films decoded by: core/tests/mg_java_tests.c.)
+TESTS_SHELL=0
+[ "$WHAT" = tests ] && [ "${MEGLER_TESTS_SHELL:-0}" = 1 ] && TESTS_SHELL=1
 for s in core/src/appx/*.c; do HOST_SRCS+=("$s"); done
 COFF_FLAGS=(--target=$WIN /nologo /c /O2 /MT /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS /D_CRT_NONSTDC_NO_WARNINGS /DMG_ELF_HOST=1
             /Icore/src /Icore/third_party/zlib -Wno-microsoft-anon-tag -Wno-unused-parameter)
+[ "$TESTS_SHELL" = 1 ] && COFF_FLAGS+=(/DMG_TESTS_SHELL=1)
 COFF_OUT="$OUT/coff"
 COFF_EDGE=0
 if [ "$WHAT" = app ]; then
@@ -188,8 +195,35 @@ python tools/build-coff.py "$(w "$LLVM/clang-cl.exe")" "$coff_win" "${MEGLER_COF
 if [ "$WHAT" = app ]; then exit 0; fi
 objs=()
 while IFS= read -r name; do objs+=("$coff_win\\$name"); done < "$COFF_OUT/objects.list"
+SHELL_LIBS=()
+if [ "$TESTS_SHELL" = 1 ]; then
+  mkdir -p "$OUT/shell"
+  for s in app/Megler/player/GfxHost.cpp core/tests/mg_gfx_windows.cpp; do
+    o="$OUT/shell/$(basename "$s" .cpp).obj"
+    if [ ! -f "$o" ] || [ "$s" -nt "$o" ] || [ app/Megler/player/GfxHost.h -nt "$o" ] || [ core/include/megler.h -nt "$o" ]; then
+      "$MEGLER_VC/bin/Hostx64/$VCARCH/cl.exe" /nologo /c /O2 /MT /W3 /EHsc /GR /permissive- /std:c++20 /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX \
+        /D_CRT_SECURE_NO_WARNINGS "/I$(w "$ROOT/app/Megler")" "/I$(w "$ROOT/core/include")" "/Fo$(w "$o")" "$(w "$ROOT/$s")" || exit 1
+    fi
+    objs+=("$(w "$o")")
+  done
+  for s in app/Megler/player/{StorageHost,CodecHost,PictureEncoder,MediaHost,PdfHost}.cpp app/Megler/shell/Strings.cpp core/tests/mg_{storage,codec,pdf}_windows.cpp; do
+    o="$OUT/shell/$(basename "$s" .cpp).obj"
+    if [ ! -f "$o" ] || [ "$s" -nt "$o" ] || [ core/include/megler.h -nt "$o" ]; then
+      INCLUDE="$INCLUDE;$(w "$SDK/Include/$SDKV/winrt");$(w "$SDK/Include/$SDKV/cppwinrt")" \
+        "$MEGLER_VC/bin/Hostx64/$VCARCH/cl.exe" /nologo /c /O1 /MT /W3 /EHsc /GR /permissive- /std:c++20 /utf-8 /Zc:__cplusplus /bigobj /DUNICODE /D_UNICODE /DNOMINMAX \
+        /D_CRT_SECURE_NO_WARNINGS /DWINAPI_FAMILY=WINAPI_FAMILY_APP "/I$(w "$ROOT/app/Megler")" "/I$(w "$ROOT/core/include")" "/Fo$(w "$o")" "$(w "$ROOT/$s")" || exit 1
+    fi
+    objs+=("$(w "$o")")
+  done
+  SHELL_LIBS=(d2d1.lib dwrite.lib windowscodecs.lib dxguid.lib user32.lib gdi32.lib mfplat.lib mfreadwrite.lib mfuuid.lib mf.lib runtimeobject.lib)
+fi
+# What the core's ELF asks of its program has to be in Megler.exe too, which has every one of these files but mg_desktop_tests.c: so nothing
+# of it may be there alone. (A function of the tests was, on 2026-12-27: the test program linked, and none of the desktop packages.)
+names() { "$LLVM/llvm-nm.exe" -j "$1" "$(w "$COFF_OUT/$(grep "$2\.obj$" "$COFF_OUT/objects.list")")" | tr -d '\r' | sort -u; }
+alone="$(comm -12 <(names --undefined-only core_glue) <(names --defined-only mg_desktop_tests))"
+[ -z "$alone" ] || { echo "the core asks for what mg_desktop_tests.c alone has, and Megler.exe has not: $alone" >&2; exit 1; }
 "$LLVM/lld-link.exe" /nologo /machine:$MACHINE /subsystem:console "/out:$(w "$OUT/mg_tests.exe")" "${objs[@]}" \
-  bcrypt.lib synchronization.lib ws2_32.lib iphlpapi.lib ole32.lib oleaut32.lib d3d11.lib dxgi.lib
+  bcrypt.lib synchronization.lib ws2_32.lib iphlpapi.lib ole32.lib oleaut32.lib d3d11.lib dxgi.lib ${SHELL_LIBS[@]+"${SHELL_LIBS[@]}"}
 echo "built $OUT/mg_tests.exe"
 
 if [ "$RUN" = 1 ]; then

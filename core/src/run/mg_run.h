@@ -40,7 +40,7 @@ void mg_run_gamepad_axes(int device_id, const float *axes);
 char *mg_run_input_devices(void);
 /* A game controller's axes as last said (MEGLER_GAMEPAD_AXES of them): false where no game controller has that id. */
 bool mg_run_gamepad_axes_now(int device_id, float *axes);
-int mg_run_back(unsigned quiet_ms, unsigned max_ms);
+int mg_run_back(unsigned quiet_ms, unsigned max_ms, unsigned by_ms, void (*answered)(int verdict, void *user), void *user);
 void mg_run_set_paused(bool paused);
 void mg_run_set_focused(bool focused);
 /* How many times the app's window has had the focus again (mg_run_set_focused true): a refusal of Windows' kept until then (the camera's) is asked again. */
@@ -72,6 +72,16 @@ void mg_run_files(const char *data_dir, const char *storage_dir, const char *pac
  * google-signed-out, which megler.Accounts acts on.
  */
 bool mg_run_clear_data_if_asked(const char *data_dir, const char *storage_dir, const char *package);
+/* Whether Google's own Play services have this device registered and, for one of Google's own apps, a Google account is signed in. */
+bool mg_run_services_settled(const char *storage_dir, const char *package);
+/*
+ * Whether Google Play services are owed Android's boot in this app's process, `package`'s, and that it was done there: once a day, or
+ * with another APK of theirs, by one of Google's own apps, or by any that is there after three days without.
+ */
+bool mg_run_services_boot_due(const char *storage_dir, const char *gms_apk, const char *package);
+void mg_run_services_boot_done(const char *storage_dir, const char *gms_apk);
+/* An app's start with Google Play services of the APK `gms_apk`: whether they are to look through their modules at it again. Before their code runs. */
+void mg_run_services_scanned(const char *storage_dir, const char *gms_apk);
 /*
  * What mg_run_files does next: where Google Play services have no data yet (no <storage_dir>/services/<data or
  * data-microg>/com.google.android.gms: a first start, or Clear Data just done), the mark .megler-keystore-shared is left
@@ -88,6 +98,13 @@ bool mg_run_clear_data_asked(const char *storage_dir, const char *package);
  */
 bool mg_run_clear_cache_if_asked(const char *data_dir, const char *storage_dir, const char *package);
 bool mg_run_clear_cache_asked(const char *storage_dir, const char *package);
+/*
+ * And last, the app's private files Install Data from ZIP left for it (megler_data_zip_install: <storage_dir>/put-data/<package>)
+ * put in their place, each over the one that was there; a database's journals of before (-journal, -wal, -shm) go, as they
+ * are another's. True when there were any.
+ */
+#define MG_RUN_PUT_DATA "put-data"
+bool mg_run_put_data_if_there(const char *data_dir, const char *storage_dir, const char *package);
 /* Whether a package is one of Google Play services' (or a microG of another name): its private files are in the shared folder's
    services, every app's to read. */
 bool mg_run_service_package(const char *package);
@@ -105,6 +122,12 @@ char *mg_run_own_storage(const char *data_dir, const char *package);
  * The links and their names are copied. Not while an app runs.
  */
 void mg_run_storage(const char *data_dir, const megler_storage_host *storage);
+/* The shell's functions for files the user chose a place for (megler_system_host.open_saved, remove_saved), from the next mg_run_storage on. */
+void mg_run_saved_files(const megler_system_host *system);
+/* The app's own code waits here, on its main thread, for the shell that began it early (megler_app_waits): how long it did, in milliseconds. */
+u32 mg_run_wait_for_shell(void);
+/* Whether it is waiting there now (for the tests). */
+bool mg_run_waits_for_shell(void);
 /*
  * The shell's own picture of a file in one of its links (megler_storage_host.thumbnail), `host_path` the file's host path
  * (mg_fs_host_path: a foreign one), `size` and `mode` as megler.h has them: asked for, and waited for up to `timeout_ms`.
@@ -120,8 +143,9 @@ bool mg_run_storage_thumbnail(const char *host_path, int size, int mode, unsigne
  * holds a level or a voltage. Until mg_battery_set says otherwise the answer is a full, healthy battery on mains power:
  * the shell knows the real one (Windows.Devices.Power) and sets it whenever it changes, from any thread (megler.h's
  * megler_set_battery, which fills in what a phone with Windows does not say). An app sees a new state when it next asks,
- * and is told of one: mg_battery_changes counts the times the charge, the status or what it is plugged into became
- * another, and a driver that watches the count sends Android's broadcasts (the Java driver does, on the app's main thread).
+ * and is told of one: mg_battery_changes counts the times the charge (the level or the microampere-hours), the status or what it
+ * is plugged into became another, and a driver that watches the count sends Android's broadcasts (the Java driver does, on the
+ * app's main thread).
  */
 typedef struct mg_battery {
     int level, scale;    /* the charge, level out of scale; Android's own scale is 100 */
@@ -132,6 +156,12 @@ typedef struct mg_battery {
     int temperature;     /* tenths of a degree Celsius */
     bool present;        /* there is a battery */
     char technology[16]; /* its kind as Android names it: "Li-ion" */
+    /* What the phone measures of it, in BatteryManager's units; what it does not is never told as a number. */
+    bool has_current;
+    int current_ua;      /* microamperes that go into it; below zero, that come out of it */
+    int charge_uah;      /* what is in it now, in microampere-hours, and what it holds, fully charged, today, and held when it was new; 0: not known */
+    int full_uah, design_uah;
+    int energy_mwh;      /* what is in it now, in milliwatt-hours; 0: not known */
 } mg_battery;
 void mg_battery_read(mg_battery *out);
 /* NULL: back to the answer before any call. */
@@ -170,6 +200,13 @@ typedef struct mg_media_volume {
 void mg_media_volume_read(mg_media_volume *out);
 /* False when it is what it was already. A level below 0: not followed (the rest is then nothing). */
 bool mg_media_volume_set(float level, bool muted, bool settable);
+/*
+ * The app sets it: Windows is asked by `ask` (megler_audio_host.volume), whether it took it. It is so here before Windows is
+ * asked, as what Windows says of it, or of a change after it, comes later and stands. A change the app is still to be told of
+ * is then the one it has made itself: two changes of Windows' at once, a move and a mute, were told as a mute each, the
+ * second after the app had set the volume because of the first -- one that turns it up when it is muted did so twice.
+ */
+bool mg_media_volume_by_app(float level, int mute, bool (MEGLER_CB *ask)(void *user, float level, int mute), void *user);
 u32 mg_media_volume_changes(void);
 
 /* The phone's cellular side, as megler_set_cellular says it (megler.h). Until it is said: no SIM. */
@@ -225,12 +262,17 @@ void mg_run_orientation_requested(int requested);
 void mg_run_count_frame(void);
 /* The app has ended; tells the shell once. */
 void mg_run_ended(int status, const char *reason);
+/* Nothing caught an exception on the main thread, and the app's handler of such has it: should that end the process, this is what it ends for, not an exit of the
+   app's own; NULL: it goes on. */
+void mg_run_dying(const char *reason);
 /*
  * The app's own process is ending with activities still to come (megler.Restarts, from the Java exit): the shell is to start
  * the app again for them (megler_restart_asked), `activity` the first, for the log. Before the exit's mg_run_ended.
  */
 void mg_run_restart_asked(const char *activity);
 bool mg_run_restart_wanted(void);
+/* The app is being brought back on the page it was on when the system ended it (megler.KeptTask): a fault until this is said to be over has it started again, from its first page. */
+void mg_run_comes_back(bool on);
 
 const char *megler_data_dir(void);
 const char *megler_package_dir(void);

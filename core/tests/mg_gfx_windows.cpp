@@ -14,12 +14,14 @@
 #include <d3d11.h>
 
 #include "player/GfxHost.h"
+#include "player/Room.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -94,12 +96,12 @@ ID3D11Texture2D* windowBack(void*, int width, int height, int* age) {
 
 /// What the window shows, top row first, read through a staging copy under
 /// Direct2D's lock on the device, as WindowHost uses the device's context.
-bool readWindow(std::vector<uint32_t>& out) {
+bool readTexture(ID3D11Texture2D* texture, std::vector<uint32_t>& out) {
     megler::app::GfxHost& gfx = megler::app::GfxHost::shared();
     ID3D11Device* device = gfx.device();
-    if (!device || !g_window.texture) return false;
+    if (!device || !texture) return false;
     D3D11_TEXTURE2D_DESC td = {};
-    g_window.texture->GetDesc(&td);
+    texture->GetDesc(&td);
     td.Usage = D3D11_USAGE_STAGING;
     td.BindFlags = 0;
     td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
@@ -109,7 +111,7 @@ bool readWindow(std::vector<uint32_t>& out) {
     device->GetImmediateContext(&context);
     bool ok = false;
     gfx.lockDevice();
-    context->CopyResource(staging, g_window.texture);
+    context->CopyResource(staging, texture);
     D3D11_MAPPED_SUBRESOURCE mapped = {};
     if (SUCCEEDED(context->Map(staging, 0, D3D11_MAP_READ, 0, &mapped))) {
         out.resize(size_t(td.Width) * td.Height);
@@ -122,6 +124,130 @@ bool readWindow(std::vector<uint32_t>& out) {
     context->Release();
     staging->Release();
     return ok;
+}
+bool readWindow(std::vector<uint32_t>& out) { return readTexture(g_window.texture, out); }
+
+/// A window whose pictures go straight into a swap chain's back buffer, as WindowHost's do (backTarget, showBackBuffer): one
+/// texture stands for the back buffer, as Direct3D 11 hands it out, and what it holds as a picture is begun is the picture
+/// shown three before, for the three buffers take turns.
+struct TestChain {
+    ID3D11Texture2D* back = nullptr;
+    ID3D11Texture2D* buffers[3] = {};
+    int at = 0, last = 0, age = 0, shown = 0;
+    void let() {
+        if (back) back->Release();
+        for (ID3D11Texture2D* b : buffers)
+            if (b) b->Release();
+        *this = TestChain();
+    }
+} g_chain;
+
+ID3D11Texture2D* chainBack(void*, int width, int height, int* age) {
+    *age = 0;
+    ID3D11Device* device = megler::app::GfxHost::shared().device();
+    if (!device) return nullptr;
+    if (!g_chain.back) {
+        D3D11_TEXTURE2D_DESC td = {};
+        td.Width = UINT(width);
+        td.Height = UINT(height);
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        const std::vector<uint32_t> none(size_t(width) * height, 0xFF123456u); // (a colour no picture of these tests has)
+        const D3D11_SUBRESOURCE_DATA data = {none.data(), UINT(width * 4), 0};
+        if (FAILED(device->CreateTexture2D(&td, &data, &g_chain.back))) return nullptr;
+        for (ID3D11Texture2D*& b : g_chain.buffers)
+            if (FAILED(device->CreateTexture2D(&td, &data, &b))) return nullptr;
+    }
+    *age = g_chain.age;
+    return g_chain.back;
+}
+
+void chainShow(void*) {
+    megler::app::GfxHost& gfx = megler::app::GfxHost::shared();
+    ID3D11DeviceContext* context = nullptr;
+    gfx.device()->GetImmediateContext(&context);
+    gfx.lockDevice();
+    context->CopyResource(g_chain.buffers[g_chain.at], g_chain.back);
+    g_chain.last = g_chain.at;
+    g_chain.at = (g_chain.at + 1) % 3;
+    context->CopyResource(g_chain.back, g_chain.buffers[g_chain.at]);
+    gfx.unlockDevice();
+    context->Release();
+    if (g_chain.age < 3) ++g_chain.age;
+    ++g_chain.shown;
+}
+
+/// Small rectangles drawn on a window's canvas one after another, each shown alone (its place is all that is said to have
+/// changed), straight into the buffers of TestChain (`chain`) or into the window's one texture; one drawing in the middle refused by Direct2D, the device not lost:
+/// whether the window is each time as the rectangles make it. `want`: the window as it is before the first, rows top first.
+/// The number of the first picture that was not right, or -1; -2: a picture was not shown; -3: the refused one was, though
+/// `refusedIsSeen` says it is not (it is where another way to the window takes its place at once); -4: no texture to keep the
+/// window's in. (No rectangle from
+/// `skipTop` to `skipBottom`: a layer lies there.)
+int partsIntoWindow(const megler_gfx_host* h, void* cv, int w, int hgt, std::vector<uint32_t> want, int skipTop, int skipBottom, bool refusedIsSeen, bool chain) {
+    megler::app::GfxHost& gfx = megler::app::GfxHost::shared();
+    std::vector<uint32_t> shown;
+    const auto count = [&] { return chain ? g_chain.shown : g_window.shown; };
+    const auto putBack = [&](ID3D11Texture2D* to, ID3D11Texture2D* from) {
+        ID3D11DeviceContext* context = nullptr;
+        gfx.device()->GetImmediateContext(&context);
+        gfx.lockDevice();
+        context->CopyResource(to, from);
+        gfx.unlockDevice();
+        context->Release();
+    };
+    ID3D11Texture2D* kept = nullptr; // the window's texture as it was before the refused drawing
+    megler_gfx_paint p = {};
+    p.miter_limit = 4;
+    p.text_size = 12;
+    p.text_scale_x = 1;
+    p.blend = MEGLER_GFX_BLEND_SRC_OVER;
+    p.filter_mode = -1;
+    if (!h->present(h->user, cv, 0, 0, w, hgt)) return -2;
+    int x = 0, y = 0;
+    for (int i = 0; i < 16; i++) {
+        p.color = 0xFF000000u | uint32_t(i * 13 + 20) << 16 | uint32_t(200 - i * 9) << 8 | uint32_t(i * 7 + 60);
+        const bool refused = i == 7;
+        h->draw_rect(h->user, cv, float(x), float(y), float(x + 6), float(y + 6), &p, nullptr);
+        for (int r = y; r < y + 6; r++)
+            for (int c = x; c < x + 6; c++) want[size_t(r) * w + c] = p.color;
+        const int before = count();
+        if (refused) {
+            if (!chain) {
+                D3D11_TEXTURE2D_DESC td = {};
+                g_window.texture->GetDesc(&td);
+                if (FAILED(gfx.device()->CreateTexture2D(&td, nullptr, &kept))) return -4;
+                putBack(kept, g_window.texture);
+            }
+            gfx.refuseWindowDrawing();
+        }
+        h->present(h->user, cv, x, y, 6, 6);
+        if (refused && !refusedIsSeen) {
+            if (count() != before) return -3;
+            // (Direct2D may have drawn what it says it refused: here it did not, and the texture is as it was.)
+            putBack(chain ? g_chain.back : g_window.texture, chain ? g_chain.buffers[g_chain.at] : kept);
+            // (What Direct2D made of the refused drawing in the canvas itself is its own matter: the rectangle is drawn again,
+            // and shown by the core's other way, with the next here.)
+            h->draw_rect(h->user, cv, float(x), float(y), float(x + 6), float(y + 6), &p, nullptr);
+            if (kept) kept->Release();
+        } else {
+            if (count() != before + 1) return -2;
+            if (!readTexture(chain ? g_chain.buffers[g_chain.last] : g_window.texture, shown) || shown.size() != want.size()) return i;
+            for (size_t k = 0; k < want.size(); k++)
+                if ((shown[k] | 0xFF000000u) != (want[k] | 0xFF000000u)) return i;
+        }
+        x += 8;
+        if (x + 6 > w) {
+            x = 0;
+            y += 8;
+            while (y + 6 > skipTop && y < skipBottom) y += 8;
+        }
+    }
+    return -1;
 }
 
 } // namespace
@@ -149,6 +275,8 @@ const megler_gfx_host* mg_gfx_windows_host(void (*line)(const char* text, void* 
         for (const char* at = fonts; *at; at++) folder += wchar_t(static_cast<unsigned char>(*at));
         gfx.setFontFolder(folder.c_str());
     }
+    // (Its device made on another thread, as a session has it made while the app starts: the tests' first drawing finds it, or waits for it.)
+    std::thread([&gfx] { gfx.warm(); }).detach();
     host = gfx.callbacks();
     return &host;
 }
@@ -429,6 +557,33 @@ int mg_gfx_windows_check_gl(const megler_gfx_host* h, void (*line)(const char* t
         check(h->present(h->user, cv, 0, 0, w, hgt) && readWindow(shown), "an opaque frame over the views was not shown");
         check(shown.size() == memory.size() && (shown[10 * w + 20] & 0x00FFFFFFu) == 0u && (shown[10 * w + 40] & 0x00FFFFFFu) == 0x80u,
               "an opaque frame over the views is not over them whatever its alpha");
+        // The same straight into the buffers of a swap chain in turn, and into the window's texture, the views changed beside the frame, one drawing refused:
+        // an opaque frame, which goes into the buffer without a composing (showStraight; refused, the window is composed), and a
+        // translucent one, which does not.
+        for (int way = 0; way < 4; way++) {
+            const bool clear = (way & 1) != 0, straight = way < 2;
+            megler::app::GfxHost::Window chain = window;
+            if (straight) {
+                chain.back = chainBack;
+                chain.showBack = chainShow;
+            }
+            gfx.setWindow(chain);
+            for (uint32_t& px : frame) px = 0xFF00FF00u;
+            draw();
+            h->draw_color(h->user, cv, 0xFFFFFFFFu, MEGLER_GFX_BLEND_SRC);
+            h->gl_place(h->user, 0, 16, 8, 32, 24, clear ? MEGLER_GL_ABOVE | MEGLER_GL_TRANSLUCENT : MEGLER_GL_ABOVE);
+            check(h->gl_frame(h->user, 0, handle, fw, fh), "a frame for the swap chain's buffers was not taken");
+            std::vector<uint32_t> want(size_t(w) * hgt, 0xFFFFFFFFu);
+            for (int y = 8; y < 32; y++)
+                for (int x = 16; x < 48; x++) want[size_t(y) * w + x] = 0xFF00FF00u;
+            const int wrong = partsIntoWindow(h, cv, w, hgt, want, 8, 32, straight && !clear, straight);
+            char what[200];
+            snprintf(what, sizeof(what), "parts beside %s frame, into %s, one drawing (7) refused: picture %d is not right (-2 not shown, -3 the refused shown)",
+                     clear ? "a translucent" : "an opaque", straight ? "three buffers in turn" : "the window's texture", wrong);
+            check(wrong == -1, what);
+            gfx.setWindow(window);
+            g_chain.let();
+        }
         h->gl_place(h->user, 0, 0, 0, 0, 0, 0);
         check(h->present(h->user, cv, 0, 0, w, hgt) && readWindow(shown) && (shown[10 * w + 20] | 0xFF000000u) == 0xFFFFFFFFu, "the views are not alone again once the layer over them is gone");
         const megler::app::GfxHost::Counts after = gfx.counts();
@@ -446,6 +601,37 @@ int mg_gfx_windows_check_gl(const megler_gfx_host* h, void (*line)(const char* t
     }
     angleContext->Release();
     angle->Release();
+    return failed;
+}
+
+extern "C" void mg_host_reserve_want(uint32_t count, uint32_t mb);
+extern "C" uint32_t mg_host_reserve_refill(void);
+extern "C" uint32_t mg_host_reserve_held(uint32_t* count);
+
+/// What Windows' graphics make, asked for again where they had no memory for it (player/Room.h): once for each reserve of addresses that is given back for it, no more than three times, not at all where
+/// there is none, nor for any other error. Lines to `line`; how many checks failed.
+int mg_gfx_windows_check_room(void (*line)(const char* text, void* user), int* checks) {
+    int failed = 0, asked = 0;
+    auto check = [&](bool ok, const char* what) {
+        ++*checks;
+        if (!ok) { ++failed; line(what, nullptr); }
+    };
+    auto refusing = [&asked](int times, HRESULT with) {
+        asked = 0;
+        return [&asked, times, with] { return asked++ < times ? with : S_OK; };
+    };
+    auto held = [] { uint32_t count = 0; mg_host_reserve_held(&count); return count; };
+    line("  what Direct3D had no memory for, asked for again with the addresses kept in reserve", nullptr);
+    mg_host_reserve_want(0, 0);
+    while (held() && megler_spare_addresses()) { }
+    check(megler::app::withRoom(refusing(9, E_OUTOFMEMORY)) == E_OUTOFMEMORY && asked == 1, "  FAIL with no reserve it is asked once");
+    mg_host_reserve_want(2, 8);
+    mg_host_reserve_refill();
+    check(held() == 2, "  FAIL two reserves are held");
+    check(megler::app::withRoom(refusing(9, E_FAIL)) == E_FAIL && asked == 1 && held() == 2, "  FAIL another error is not asked again, and costs no reserve");
+    check(megler::app::withRoom(refusing(1, E_OUTOFMEMORY)) == S_OK && asked == 2 && held() == 1, "  FAIL one reserve is given, and it is asked again");
+    check(megler::app::withRoom(refusing(9, E_OUTOFMEMORY)) == E_OUTOFMEMORY && asked == 2 && held() == 0, "  FAIL the last reserve is given, and no more is asked");
+    mg_host_reserve_want(0, 0);
     return failed;
 }
 
@@ -626,6 +812,74 @@ int mg_gfx_windows_check_canvas(const megler_gfx_host* h, void (*line)(const cha
     }
     h->canvas_free(h->user, ac); h->canvas_free(h->user, ec);
     h->bitmap_gone(h->user, 0x7F000001u);
+    // canvas_from / canvas_rest: repeated per-frame Canvas wrappers over one bitmap transfer the live GPU target with zero
+    // readbacks of the source or extra live GPU targets, and waking a rested canvas preserves its saved clip and matrix.
+    check(h->canvas_from && h->canvas_rest, "  FAIL canvas_from or canvas_rest callback missing");
+    if (h->canvas_from && h->canvas_rest) {
+        enum { w = 128, hgt = 128, turns = 12 };
+        std::vector<uint32_t> buf(w * hgt, 0), dstBuf(w * hgt, 0);
+        std::vector<void*> old;
+        void* cur = h->canvas_new(h->user, buf.data(), w, hgt, w * 4);
+        void* dstCv = h->canvas_new(h->user, dstBuf.data(), w, hgt, w * 4);
+        check(cur && dstCv, "  FAIL canvas_from fixture could not be created");
+        if (cur && dstCv) {
+            h->draw_color(h->user, cur, 0xFF102030u, MEGLER_GFX_BLEND_SRC);
+            h->save(h->user, cur);
+            h->clip_rect(h->user, cur, 0, 0, 64, 128, MEGLER_GFX_CLIP_INTERSECT);
+            h->draw_color(h->user, dstCv, 0xFF000000u, MEGLER_GFX_BLEND_SRC);
+            h->flush(h->user, dstCv); // warm dstCv's pooled readable once before counting
+            const auto startCounts = gfx.counts();
+            const float whole[] = {0, 0, float(w), float(hgt)};
+            paint.color = 0xFFFFFFFFu; paint.blend = MEGLER_GFX_BLEND_SRC_OVER; paint.filter_mode = -1; paint.flags = 0;
+            for (int i = 0; i < turns; i++) {
+                void* next = h->canvas_from(h->user, buf.data(), w, hgt, w * 4, cur);
+                check(next != nullptr, "  FAIL canvas_from refused an eligible canvas");
+                if (!next) break;
+                old.push_back(cur);
+                cur = next;
+                megler_gfx_paint step = paint;
+                step.color = 0xFF000000u | (unsigned(i + 1) * 0x110509u);
+                h->draw_rect(h->user, cur, float(i * 8), 8, float(i * 8 + 8), 40, &step, nullptr);
+                check(h->draw_canvas(h->user, dstCv, cur, whole, whole, &paint), "  FAIL draw_canvas after canvas_from rejected");
+                h->flush(h->user, dstCv); // end destination frame so ReadPin releases before next frame's handoff
+            }
+            const auto afterCounts = gfx.counts();
+            check(afterCounts.readBacks == startCounts.readBacks + turns, "  FAIL canvas_from loop read back the source canvas");
+            check(afterCounts.bitmapsLive == startCounts.bitmapsLive, "  FAIL retired canvas_from wrappers allocated extra GPU targets");
+            // Flush current picture to memory, rest `cur`, and wake `old[0]` (which still has its saved left-half clip!).
+            h->flush(h->user, cur);
+            h->canvas_rest(h->user, cur);
+            h->touched(h->user, old[0]);
+            megler_gfx_paint green = paint;
+            green.color = 0xFF00E040u;
+            h->draw_rect(h->user, old[0], 0, 80, 128, 120, &green, nullptr);
+            h->restore(h->user, old[0]);
+            h->flush(h->user, old[0]);
+            check(buf[20 * w + 4] == (0xFF000000u | 0x110509u) && buf[20 * w + (turns - 1) * 8 + 4] == (0xFF000000u | (unsigned(turns) * 0x110509u)),
+                  "  FAIL canvas_from lost incremental GPU drawings across handoffs");
+            check(buf[96 * w + 16] == 0xFF00E040u && buf[96 * w + 96] == 0xFF102030u,
+                  "  FAIL waking a rested canvas lost its saved clip or prior memory");
+            // Flushing 6 separate canvases of the same size reuses 1 pooled readable staging bitmap rather than pinning 6.
+            const auto beforeFlushes = gfx.counts().bitmapsLive;
+            std::vector<void*> many;
+            std::vector<std::vector<uint32_t>> manyMem(6, std::vector<uint32_t>(96 * 96, 0));
+            for (int i = 0; i < 6; i++) {
+                void* mc = h->canvas_new(h->user, manyMem[size_t(i)].data(), 96, 96, 96 * 4);
+                if (mc) {
+                    h->draw_color(h->user, mc, 0xFF336699u, MEGLER_GFX_BLEND_SRC);
+                    many.push_back(mc);
+                }
+            }
+            const auto afterMake = gfx.counts().bitmapsLive;
+            for (void* mc : many) h->flush(h->user, mc);
+            check(gfx.counts().bitmapsLive <= afterMake + 1 && beforeFlushes >= 0,
+                  "  FAIL flushed canvases pinned one readable staging bitmap per canvas");
+            for (void* mc : many) h->canvas_free(h->user, mc);
+        }
+        for (void* c : old) if (c) h->canvas_free(h->user, c);
+        if (cur) h->canvas_free(h->user, cur);
+        if (dstCv) h->canvas_free(h->user, dstCv);
+    }
     // A changing upload must preserve earlier unflushed drawings, other
     // canvases and a shader made from the original immutable image.
     {
@@ -655,6 +909,81 @@ int mg_gfx_windows_check_canvas(const megler_gfx_host* h, void (*line)(const cha
         check(gfx.counts().uploads >= counts.uploads + 22, "  FAIL changing image did not reuse private upload textures");
         h->shader_free(h->user, shader); h->canvas_free(h->user, ca); h->canvas_free(h->user, cb);
         h->bitmap_gone(h->user, image.id);
+    }
+    // Changing image across separate frame endings, plus draw_canvas under fractional/center-cropped rounded-rectangle clips.
+    {
+        std::vector<uint32_t> pixels(256 * 256, 0xFF203040u), out(40 * 40, 0), ref(40 * 40, 0), srcBuf(16 * 16, 0);
+        void* co = h->canvas_new(h->user, out.data(), 40, 40, 160);
+        void* cr = h->canvas_new(h->user, ref.data(), 40, 40, 160);
+        void* cs = h->canvas_new(h->user, srcBuf.data(), 16, 16, 64);
+        check(co && cr && cs, "  FAIL per-frame changing / rounded draw_canvas fixture could not be created");
+        if (co && cr && cs) {
+            megler_gfx_image anim = {pixels.data(), 256, 256, 1024, 0x7F000003u, 1};
+            const float wholeAnim[] = {0, 0, 256, 256}, cell[] = {4, 4, 20, 20};
+            paint.color = 0xFFFFFFFFu; paint.blend = MEGLER_GFX_BLEND_SRC_OVER; paint.filter_mode = -1; paint.flags = 0;
+            const auto beforeAnim = gfx.counts();
+            bool animOk = true;
+            for (unsigned f = 0; f < 8; ++f) {
+                const uint32_t expectedPx = 0xFF203040u + f * 0x00110905u;
+                std::fill(pixels.begin(), pixels.end(), expectedPx);
+                anim.version = f + 1;
+                h->draw_color(h->user, co, 0xFF000000u, MEGLER_GFX_BLEND_SRC);
+                h->draw_bitmap(h->user, co, &anim, wholeAnim, cell, &paint);
+                h->flush(h->user, co);
+                if (out[10 * 40 + 10] != expectedPx) animOk = false;
+            }
+            check(animOk, "  FAIL per-frame changing image ring did not show every frame's version");
+            check(gfx.counts().keptMade == beforeAnim.keptMade + 1 && gfx.counts().uploads == beforeAnim.uploads + 7,
+                  "  FAIL per-frame changing image ring did not keep upload count exact");
+            h->bitmap_gone(h->user, anim.id);
+
+            // Fractional scrolled rounded-rectangle clip + center-cropped fractional destination with draw_canvas vs draw_bitmap.
+            h->draw_color(h->user, cs, 0xFF3080E0u, MEGLER_GFX_BLEND_SRC);
+            paint.color = 0xFFE04060u;
+            h->draw_rect(h->user, cs, 0, 8, 16, 16, &paint, nullptr);
+            const float l = 4.4f, t = 5.6f, r = 35.4f, b = 34.6f, rad = 8.0f, q = 0.5522847f * rad;
+            const float rrPath[] = {
+                MEGLER_GFX_PATH_MOVE, l + rad, t,
+                MEGLER_GFX_PATH_LINE, r - rad, t,
+                MEGLER_GFX_PATH_CUBIC, r - rad + q, t, r, t + rad - q, r, t + rad,
+                MEGLER_GFX_PATH_LINE, r, b - rad,
+                MEGLER_GFX_PATH_CUBIC, r, b - rad + q, r - rad + q, b, r - rad, b,
+                MEGLER_GFX_PATH_LINE, l + rad, b,
+                MEGLER_GFX_PATH_CUBIC, l + rad - q, b, l, b - rad + q, l, b - rad,
+                MEGLER_GFX_PATH_LINE, l, t + rad,
+                MEGLER_GFX_PATH_CUBIC, l, t + rad - q, l + rad - q, t, l + rad, t,
+                MEGLER_GFX_PATH_CLOSE
+            };
+            const float src16[] = {0, 0, 16, 16}, croppedDst[] = {4.4f, -2.35f, 35.4f, 42.55f};
+            paint.color = 0xFFFFFFFFu; paint.flags = MEGLER_GFX_ANTI_ALIAS | MEGLER_GFX_FILTER_BITMAP;
+            h->draw_color(h->user, co, 0xFFFFFFFFu, MEGLER_GFX_BLEND_SRC);
+            h->save(h->user, co);
+            h->clip_path(h->user, co, rrPath, int(sizeof(rrPath) / sizeof(rrPath[0])), MEGLER_GFX_WINDING, MEGLER_GFX_CLIP_INTERSECT);
+            const auto rbBefore = gfx.counts().readBacks;
+            check(h->draw_canvas(h->user, co, cs, src16, croppedDst, &paint), "  FAIL rounded draw_canvas rejected");
+            check(gfx.counts().readBacks == rbBefore, "  FAIL rounded draw_canvas read its source back");
+            h->restore(h->user, co);
+
+            h->flush(h->user, cs);
+            megler_gfx_image srcImg = {srcBuf.data(), 16, 16, 64, 0x7F000004u, 1};
+            h->draw_color(h->user, cr, 0xFFFFFFFFu, MEGLER_GFX_BLEND_SRC);
+            h->save(h->user, cr);
+            h->clip_path(h->user, cr, rrPath, int(sizeof(rrPath) / sizeof(rrPath[0])), MEGLER_GFX_WINDING, MEGLER_GFX_CLIP_INTERSECT);
+            h->draw_bitmap(h->user, cr, &srcImg, src16, croppedDst, &paint);
+            h->restore(h->user, cr);
+            h->flush(h->user, co);
+            h->flush(h->user, cr);
+            int maxDiff = 0;
+            for (size_t i = 0; i < out.size(); ++i)
+                for (int s = 0; s < 32; s += 8)
+                    maxDiff = std::max(maxDiff, std::abs(int((out[i] >> s) & 255) - int((ref[i] >> s) & 255)));
+            check(out[5 * 40 + 5] == 0xFFFFFFFFu && out[12 * 40 + 20] == 0xFF3080E0u && out[28 * 40 + 20] == 0xFFE04060u && maxDiff <= 3,
+                  "  FAIL rounded fractional draw_canvas differed from draw_bitmap or missed corners");
+            h->bitmap_gone(h->user, srcImg.id);
+        }
+        if (cs) h->canvas_free(h->user, cs);
+        if (cr) h->canvas_free(h->user, cr);
+        if (co) h->canvas_free(h->user, co);
     }
     return failed;
 }
@@ -731,6 +1060,74 @@ int mg_gfx_windows_check_big_text(const megler_gfx_host* h, void (*line)(const c
     snprintf(text, sizeof(text), "  FAIL the 105 px digit: %d light pixels filled as outlines, %d as glyph runs, %d pixels far apart", lightOutlined, lightRuns,
              apart);
     check(lightRuns > 1000 && lightOutlined > lightRuns * 9 / 10 && lightOutlined < lightRuns * 11 / 10 && apart < lightRuns / 20, text);
+    return failed;
+}
+
+/// A run that goes from right to left (MEGLER_GFX_TEXT_RTL): the mark after its last letter stands to the left of it, a bracket is the other one, the run
+/// begins at its left end all the same and is as wide as without, and its advances come in the text's order. Lines to `line`; how many checks failed.
+int mg_gfx_windows_check_direction(const megler_gfx_host* h, void (*line)(const char* text, void* user), int* checks) {
+    int failed = 0;
+    auto check = [&](bool ok, const char* what) {
+        ++*checks;
+        if (!ok) {
+            ++failed;
+            line(what, nullptr);
+        }
+    };
+    line("  runs of text from right to left", nullptr);
+    constexpr int w = 240, h2 = 80;
+    megler_gfx_paint paint = {};
+    paint.color = 0xFF000000u; paint.miter_limit = 4; paint.text_size = 40; paint.text_scale_x = 1;
+    paint.blend = MEGLER_GFX_BLEND_SRC_OVER; paint.filter_mode = -1; paint.flags = MEGLER_GFX_ANTI_ALIAS;
+    megler_gfx_paint leftward = paint;
+    leftward.flags |= MEGLER_GFX_TEXT_RTL;
+    struct Piece { const uint16_t* text; int count; float x; const megler_gfx_paint* paint; };
+    auto picture = [&](std::vector<Piece> pieces) {
+        std::vector<uint32_t> px(size_t(w) * h2, 0);
+        void* cv = h->canvas_new(h->user, px.data(), w, h2, w * 4);
+        if (!cv) return std::vector<uint32_t>();
+        h->draw_color(h->user, cv, 0xFFFFFFFFu, MEGLER_GFX_BLEND_SRC);
+        for (const Piece& p : pieces) h->draw_text(h->user, cv, p.text, p.count, p.x, 56, p.paint, nullptr, nullptr);
+        h->flush(h->user, cv);
+        h->canvas_free(h->user, cv);
+        return px;
+    };
+    // (How many pixels of two pictures are far apart, and how many of the first are dark.)
+    auto apart = [&](const std::vector<uint32_t>& a, const std::vector<uint32_t>& b, int* dark) {
+        int n = 0;
+        *dark = 0;
+        for (size_t i = 0; i < a.size() && i < b.size(); i++) {
+            *dark += (a[i] & 255) < 128;
+            n += std::abs(int(a[i] & 255) - int(b[i] & 255)) > 100;
+        }
+        return n;
+    };
+    static const uint16_t word[] = {0x05D0, 0x05D1, '!'}, letters[] = {0x05D0, 0x05D1}, mark[] = {'!'}, open[] = {'('}, close[] = {')'};
+    const float whole = h->text_measure(h->user, word, 3, &paint, nullptr), whole2 = h->text_measure(h->user, word, 3, &leftward, nullptr);
+    const float markWide = h->text_measure(h->user, mark, 1, &paint, nullptr), lettersWide = h->text_measure(h->user, letters, 2, &paint, nullptr);
+    float each[3] = {0, 0, 0}, box[4] = {0, 0, 0, 0};
+    char text[240];
+    h->text_widths(h->user, word, 3, &leftward, nullptr, each);
+    snprintf(text, sizeof(text), "  FAIL a run from right to left is %.2f wide and %.2f without it, its letters and mark %.2f and %.2f, its advances %.2f %.2f %.2f",
+             whole2, whole, lettersWide, markWide, each[0], each[1], each[2]);
+    check(whole > 20 && std::abs(whole - whole2) < 0.1f && std::abs(each[2] - markWide) < 0.1f && std::abs(each[0] + each[1] - lettersWide) < 0.1f, text);
+    h->text_bounds(h->user, word, 3, &leftward, nullptr, box);
+    snprintf(text, sizeof(text), "  FAIL its ink is from %.2f to %.2f of its %.2f", box[0], box[2], whole);
+    check(box[0] > -4 && box[2] < whole + 4 && box[2] - box[0] > whole / 2, text);
+    int dark = 0, differ = apart(picture({{word, 3, 40, &leftward}}), picture({{mark, 1, 40, &paint}, {letters, 2, 40 + markWide, &paint}}), &dark);
+    snprintf(text, sizeof(text), "  FAIL the mark at the end of a run from right to left is not at its left end: %d of %d dark pixels far apart", differ, dark);
+    check(dark > 100 && differ < dark / 8, text);
+    differ = apart(picture({{word, 3, 40, &paint}}), picture({{letters, 2, 40, &paint}, {mark, 1, 40 + lettersWide, &paint}}), &dark);
+    snprintf(text, sizeof(text), "  FAIL the mark at the end of a run of a text from left to right is not at its right end: %d of %d dark pixels far apart", differ, dark);
+    check(dark > 100 && differ < dark / 8, text);
+    differ = apart(picture({{open, 1, 40, &leftward}}), picture({{close, 1, 40, &paint}}), &dark);
+    snprintf(text, sizeof(text), "  FAIL a bracket in a run from right to left is not the other one: %d of %d dark pixels far apart", differ, dark);
+    check(dark > 30 && differ < dark / 8, text);
+    static const uint16_t soft[] = {'n', 'o', 0xAD, 'o', 0xFEFF, 'n'}, plain[] = {'n', 'o', 'o', 'n'};
+    const float softWide = h->text_measure(h->user, soft, 6, &paint, nullptr), plainWide = h->text_measure(h->user, plain, 4, &paint, nullptr);
+    differ = apart(picture({{soft, 6, 40, &paint}}), picture({{plain, 4, 40, &paint}}), &dark);
+    snprintf(text, sizeof(text), "  FAIL a soft hyphen or an empty space within a word is seen or takes room: %.2f wide and %.2f without it, %d of %d dark pixels far apart", softWide, plainWide, differ, dark);
+    check(dark > 100 && differ < dark / 8 && std::abs(softWide - plainWide) < 0.6f, text);
     return failed;
 }
 
@@ -864,6 +1261,59 @@ int mg_gfx_windows_check_present(const megler_gfx_host* h, void (*line)(const ch
         h->canvas_free(h->user, pc);
     }
     gfx.setWindow(window);
+    // An animation of mattes, as Lottie draws one: a layer, cleared by a rectangle larger than it is, a shape in it, and a second layer put on by DST_IN, cleared
+    // the same way, whose shape says how much of the first stays. The clearing does nothing, the layers being empty; the DST_IN goes onto the picture as it is, and
+    // Direct2D's drawing is ended once a frame, for the window. Then the same with that worked out over copies, as it was.
+    for (int way = 0; way < 2; way++) {
+        gfx.setModesByCopy(way == 1);
+        const int aw = 480, ah = 480;
+        std::vector<uint32_t> art(size_t(aw) * ah, 0);
+        void* ac = h->canvas_new(h->user, art.data(), aw, ah, aw * 4);
+        LARGE_INTEGER frequency, t0, t1;
+        QueryPerformanceFrequency(&frequency);
+        if (ac) {
+            const float bounds[] = {40, 40, 440, 440};
+            megler_gfx_paint clear = p, red = p, mask = p;
+            clear.blend = MEGLER_GFX_BLEND_CLEAR;
+            clear.color = 0xFF000000u;
+            red.color = 0xFFC02020u;
+            red.flags = mask.flags = MEGLER_GFX_ANTI_ALIAS;
+            mask.color = 0xFF000000u;
+            auto frame = [&] {
+                h->draw_color(h->user, ac, 0xFF204060u, MEGLER_GFX_BLEND_SRC);
+                for (int k = 0; k < 3; k++) {
+                    h->save_layer(h->user, ac, bounds, 255, MEGLER_GFX_BLEND_SRC_OVER);
+                    h->draw_rect(h->user, ac, 39, 39, 441, 441, &clear, nullptr);
+                    h->draw_oval(h->user, ac, 60, 60, 420, 420, &red, nullptr);
+                    h->save_layer(h->user, ac, bounds, 255, MEGLER_GFX_BLEND_DST_IN);
+                    h->draw_rect(h->user, ac, 39, 39, 441, 441, &clear, nullptr);
+                    h->draw_round_rect(h->user, ac, 100.0f + 60 * float(k), 100, 150.0f + 60 * float(k), 380, 20, 20, &mask, nullptr);
+                    h->restore(h->user, ac);
+                    h->restore(h->user, ac);
+                }
+                return h->present(h->user, ac, 0, 0, aw, ah);
+            };
+            bool all = frame();
+            const megler::app::GfxHost::Counts begun = gfx.counts();
+            QueryPerformanceCounter(&t0);
+            for (int i = 0; i < 100; i++) all = frame() && all;
+            readWindow(shown);
+            QueryPerformanceCounter(&t1);
+            const megler::app::GfxHost::Counts ended = gfx.counts();
+            const uint64_t effects = ended.byEffects - begun.byEffects, straight = ended.effectsStraight - begun.effectsStraight, ends = ended.drawingsEnded - begun.drawingsEnded;
+            check(all && shown.size() == art.size() && shown[240 * aw + 125] == 0xFFC02020u && shown[240 * aw + 245] == 0xFFC02020u && shown[240 * aw + 155] == 0xFF204060u &&
+                      shown[240 * aw + 90] == 0xFF204060u && shown[20 * aw + 20] == 0xFF204060u,
+                  "an animation of mattes is not drawn as it is to be (red in the three strips, the ground beside them)");
+            check(effects == 300, "clearing a layer by a rectangle took an effect");
+            if (way == 0) check(straight == 300 && ends <= 110, "a matte's layer was put on over a copy of the picture, or ended Direct2D's drawing");
+            snprintf(text, sizeof(text), "    100 frames of three mattes each%s: %llu calls put on by effects, %llu of them onto the picture as it is, %.1f drawings ended and %.0f us a frame",
+                     way ? ", over copies" : "", static_cast<unsigned long long>(effects), static_cast<unsigned long long>(straight), double(ends) / 100.0,
+                     double(t1.QuadPart - t0.QuadPart) * 1e6 / double(frequency.QuadPart) / 100.0);
+            line(text, nullptr);
+            h->canvas_free(h->user, ac);
+        }
+        gfx.setModesByCopy(false);
+    }
     // What it costs here: a frame of a 720x1280 window that redraws a strip of 720x64, shown so, against the same frame
     // flushed (read back) as before. The processor is waited for once, at the end of each hundred, by reading the window.
     {
@@ -900,6 +1350,28 @@ int mg_gfx_windows_check_present(const megler_gfx_host* h, void (*line)(const ch
                      ways[1]);
             line(text, nullptr);
         }
+    }
+    // Each buffer of a swap chain is drawn only where the pictures since its last one changed (GfxHost.cpp, directDamage). A
+    // drawing Direct2D refuses with the device not lost is in none of them, and none may keep what lay there before
+    // (a7ex-turcan's pull request 167).
+    for (int straight = 1; straight >= 0; straight--) {
+        megler::app::GfxHost::Window chain = window;
+        if (straight) {
+            chain.back = chainBack;
+            chain.showBack = chainShow;
+        }
+        gfx.setWindow(chain);
+        std::vector<uint32_t> parts(size_t(w) * hgt, 0);
+        void* pc = h->canvas_new(h->user, parts.data(), w, hgt, w * 4);
+        h->draw_color(h->user, pc, 0xFFFFFFFFu, MEGLER_GFX_BLEND_SRC);
+        const int wrong = partsIntoWindow(h, pc, w, hgt, std::vector<uint32_t>(size_t(w) * hgt, 0xFFFFFFFFu), hgt, hgt, false, straight != 0);
+        char what[200];
+        snprintf(what, sizeof(what), "parts drawn into %s, one drawing (7) refused: picture %d is not right (-2 not shown, -3 the refused shown)",
+                 straight ? "three buffers in turn" : "the window's texture", wrong);
+        check(wrong == -1, what);
+        h->canvas_free(h->user, pc);
+        gfx.setWindow(window);
+        g_chain.let();
     }
     gfx.setWindow(megler::app::GfxHost::Window());
     if (g_window.texture) g_window.texture->Release();
@@ -1196,6 +1668,49 @@ int mg_gfx_windows_check_video(const megler_gfx_host* h, void (*line)(const char
                   "a video drawn on another canvas too was taken from under the window's views");
             h->canvas_free(h->user, snapshot);
         }
+        // Turned by quarters, as a view shows a film recorded with the phone upright: under the views all the same, whole and in its
+        // place, and a new picture is composed turned.
+        {
+            const uint32_t colours[2][4] = {{0xFFC00000u, 0xFF00C000u, 0xFF0000C0u, 0xFFC0C000u}, {0xFF800000u, 0xFF008000u, 0xFF000080u, 0xFF808000u}};
+            ID3D11Texture2D* four[2] = {};
+            for (int k = 0; k < 2; k++) {
+                std::vector<uint32_t> px(16 * 16);
+                for (int y = 0; y < 16; y++)
+                    for (int x = 0; x < 16; x++) px[size_t(y) * 16 + x] = colours[k][(y >= 8 ? 2 : 0) + (x >= 8 ? 1 : 0)];
+                D3D11_TEXTURE2D_DESC td = {};
+                green->GetDesc(&td);
+                D3D11_SUBRESOURCE_DATA data = {px.data(), 16 * 4, 0};
+                if (FAILED(device->CreateTexture2D(&td, &data, &four[k]))) four[k] = nullptr;
+            }
+            check(four[0] && four[1], "no pictures of four colours");
+            const float at[4][6] = {{1, 0, 16, 0, 1, 8}, {0, -1, 48, 1, 0, 8}, {-1, 0, 48, 0, -1, 40}, {0, 1, 16, -1, 0, 40}}, straight[6] = {1, 0, 0, 0, 1, 0};
+            // Which quarter of the picture is seen above on the left, above on the right, and below them.
+            const int seen[4][4] = {{0, 1, 2, 3}, {2, 0, 3, 1}, {3, 2, 1, 0}, {1, 3, 0, 2}};
+            auto lies = [&](int q, int k) {
+                bool ok = readWindow(shown) && shown[4 * w + 4] == 0xFFFFFFFFu && shown[24 * w + 56] == 0xFFFFFFFFu;
+                for (int i = 0; ok && i < 4; i++) ok = shown[size_t(16 + 16 * (i >> 1)) * w + size_t(24 + 16 * (i & 1))] == colours[k][seen[q][i]];
+                return ok;
+            };
+            for (int q = 0; four[0] && four[1] && q < 4; q++) {
+                char what[160];
+                h->draw_color(h->user, cv, 0xFFFFFFFFu, MEGLER_GFX_BLEND_SRC);
+                h->set_matrix(h->user, cv, at[q]);
+                h->draw_texture(h->user, cv, id, 0, 0, 32, 32, 255);
+                h->set_matrix(h->user, cv, straight);
+                h->present(h->user, cv, 0, 0, w, hgt);
+                snprintf(what, sizeof(what), "a picture turned by %d quarters was not shown composed (2), or lies otherwise under the views", q);
+                check(gfx.showVideoFrame(id, four[0], 16, 16) == 2 && lies(q, 0), what);
+                snprintf(what, sizeof(what), "the next picture turned by %d quarters was not shown composed (2), or lies otherwise", q);
+                check(gfx.showVideoFrame(id, four[1], 16, 16) == 2 && lies(q, 1), what);
+                // (Drawn again whole, by a drawing of the views alone.)
+                h->draw_rect(h->user, cv, 0, 0, 2, 2, &p, nullptr);
+                snprintf(what, sizeof(what), "the views shown again have a picture turned by %d quarters lie otherwise", q);
+                check(h->present(h->user, cv, 0, 0, 2, 2) && lies(q, 1), what);
+            }
+            for (ID3D11Texture2D* t : four)
+                if (t) t->Release();
+            gfx.showVideoFrame(id, green, 16, 16);
+        }
         // Composed straight into the swap chain's back buffer (Window::back / showBack), both partial and full-screen
         // (covering the entire window so composeWindow skips the background view copy before drawing the video and UI over it).
         {
@@ -1223,6 +1738,47 @@ int mg_gfx_windows_check_video(const megler_gfx_host* h, void (*line)(const char
             check(gfx.showVideoFrame(id, blue, 16, 16) == 2 && directShown == 2 && readWindow(shown) && shown[8 * w + 8] == 0xFFFF0000u &&
                       shown[8 * w + 40] == 0xFF0000C0u && shown[40 * w + 40] == 0xFFC0C000u,
                   "a new full-screen video frame composed straight into the back buffer did not update under the views");
+            // Something drawn over all of the window first, and the view with the video over all of it after (YouTube's page in
+            // full screen: its picture of the video's colours, then the player): the views open for the video whatever lies
+            // under it. And a colour that replaces all of what was drawn, and is drawn over then, in the same drawing.
+            const uint64_t halves = gfx.wipedInHalves();
+            h->draw_color(h->user, cv, 0xFFFFFFFFu, MEGLER_GFX_BLEND_SRC);
+            check(gfx.wipedInHalves() == halves, "the first colour of a window's picture was drawn in two halves, with nothing under it yet to be shown");
+            megler_gfx_paint under = p;
+            under.color = 0xFF808000u;
+            h->draw_rect(h->user, cv, 0, 0, w, hgt, &under, nullptr);
+            under.color = 0x99000000u;
+            h->draw_rect(h->user, cv, 0, 0, w, hgt, &under, nullptr);
+            h->draw_texture(h->user, cv, id, 0, 0, w, hgt, 255);
+            h->draw_rect(h->user, cv, 4, 4, 12, 12, &p, nullptr);
+            directShown = 2;
+            check(gfx.wipedInHalves() == halves + 1, "the opening for a video over all of the window was one Clear, with something drawn under it");
+            // (The two rows in the middle, where the halves of the opening meet, have the video's two colours smoothed into one another.)
+            auto between = [&](uint32_t c) {
+                const int r = int(c >> 16 & 255), g = int(c >> 8 & 255), b = int(c & 255);
+                return abs(r - g) <= 2 && abs(r + b - 0xC0) <= 3;
+            };
+            check(h->present(h->user, cv, 0, 0, w, hgt) && readWindow(shown) && shown[8 * w + 8] == 0xFFFF0000u && shown[8 * w + 40] == 0xFF0000C0u &&
+                      between(shown[(hgt / 2 - 1) * w + 60]) && between(shown[(hgt / 2) * w + 60]) && shown[(hgt - 1) * w + 2] == 0xFFC0C000u,
+                  "a video over all of the window, with something drawn under it first, is not seen");
+            h->draw_rect(h->user, cv, 0, 0, w, hgt, &under, nullptr);
+            h->draw_color(h->user, cv, 0xFF204060u, MEGLER_GFX_BLEND_SRC);
+            h->draw_rect(h->user, cv, 4, 4, 12, 12, &p, nullptr);
+            check(h->present(h->user, cv, 0, 0, w, hgt) && readWindow(shown) && shown[8 * w + 8] == 0xFFFF0000u && shown[2 * w + 40] == 0xFF204060u &&
+                      shown[(hgt - 2) * w + 40] == 0xFF204060u && shown[(hgt / 2) * w] == 0xFF204060u && shown[(hgt / 2 - 1) * w] == 0xFF204060u,
+                  "a colour that replaces all of a drawing under way did not");
+            // The same with a drawing by an effect before the opening (a transfer mode that is not one of Direct2D's own): it ends
+            // Direct2D's drawing, and what was drawn has not been handed to the graphics processor for that.
+            h->draw_color(h->user, cv, 0xFFFFFFFFu, MEGLER_GFX_BLEND_SRC);
+            under.color = 0xFF808000u;
+            under.blend = MEGLER_GFX_BLEND_MULTIPLY;
+            h->draw_rect(h->user, cv, 0, 0, w, hgt, &under, nullptr);
+            const uint64_t afterEffect = gfx.wipedInHalves();
+            h->draw_texture(h->user, cv, id, 0, 0, w, hgt, 255);
+            check(gfx.wipedInHalves() == afterEffect + 1, "the opening for a video over all of the window was one Clear, after a drawing by an effect");
+            check(h->present(h->user, cv, 0, 0, w, hgt) && readWindow(shown) && shown[8 * w + 40] == 0xFF0000C0u && shown[(hgt - 1) * w + 2] == 0xFFC0C000u,
+                  "a video over all of the window, with an effect drawn under it first, is not seen");
+            directShown = 2;
             // Partial video + partial view update straight into the back buffer.
             h->draw_color(h->user, cv, 0xFFFFFFFFu, MEGLER_GFX_BLEND_SRC);
             h->draw_texture(h->user, cv, id, 16, 8, 48, 40, 255);
@@ -1231,6 +1787,35 @@ int mg_gfx_windows_check_video(const megler_gfx_host* h, void (*line)(const char
                       readWindow(shown) && shown[14 * w + 40] == 0xFF00C000u && shown[14 * w + 24] == 0xFFFF0000u && shown[4 * w + 4] == 0xFFFFFFFFu,
                   "a partial video composed straight into the back buffer did not keep the views around and over it");
             gfx.setWindow(window);
+        }
+        // Drawn among the views under a fractional/center-cropped rounded-rectangle clip (inline video card / circular video note):
+        // corners outside the rounded clip stay white, while the video's top and bottom halves draw in place without readbacks.
+        {
+            const float l = 12.4f, t = 6.6f, r = 52.4f, b = 42.6f, rad = 10.0f, q = 0.5522847f * rad;
+            const float rrPath[] = {
+                MEGLER_GFX_PATH_MOVE, l + rad, t,
+                MEGLER_GFX_PATH_LINE, r - rad, t,
+                MEGLER_GFX_PATH_CUBIC, r - rad + q, t, r, t + rad - q, r, t + rad,
+                MEGLER_GFX_PATH_LINE, r, b - rad,
+                MEGLER_GFX_PATH_CUBIC, r, b - rad + q, r - rad + q, b, r - rad, b,
+                MEGLER_GFX_PATH_LINE, l + rad, b,
+                MEGLER_GFX_PATH_CUBIC, l + rad - q, b, l, b - rad + q, l, b - rad,
+                MEGLER_GFX_PATH_LINE, l, t + rad,
+                MEGLER_GFX_PATH_CUBIC, l, t + rad - q, l + rad - q, t, l + rad, t,
+                MEGLER_GFX_PATH_CLOSE
+            };
+            gfx.showVideoFrame(id, blue, 16, 16);
+            h->draw_color(h->user, cv, 0xFFFFFFFFu, MEGLER_GFX_BLEND_SRC);
+            h->save(h->user, cv);
+            h->clip_path(h->user, cv, rrPath, int(sizeof(rrPath) / sizeof(rrPath[0])), MEGLER_GFX_WINDING, MEGLER_GFX_CLIP_INTERSECT);
+            h->draw_texture(h->user, cv, id, 12.4f, 2.25f, 52.4f, 46.95f, 255);
+            h->restore(h->user, cv);
+            check(h->present(h->user, cv, 0, 0, w, hgt) && readWindow(shown),
+                  "a video drawn under a rounded-rectangle clip was not shown");
+            check(shown.size() == size_t(w) * hgt && shown[7 * w + 13] == 0xFFFFFFFFu && shown[7 * w + 51] == 0xFFFFFFFFu &&
+                      shown[41 * w + 13] == 0xFFFFFFFFu && shown[41 * w + 51] == 0xFFFFFFFFu &&
+                      shown[14 * w + 32] == 0xFF0000C0u && shown[34 * w + 32] == 0xFFC0C000u,
+                  "a video drawn under a fractional rounded-rectangle clip did not keep white corners or upright colours");
         }
         h->texture_frame(h->user, id, nullptr, 0, 0);
         h->canvas_free(h->user, cv);

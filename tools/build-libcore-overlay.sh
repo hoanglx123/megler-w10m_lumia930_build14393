@@ -18,11 +18,11 @@ from pathlib import Path
 import sys
 src, overlay, out = map(Path, sys.argv[1:])
 files = []
-# A class of libcore's own (luni: android.system.Os, libcore.io) where OpenJDK's tree (ojluni) has none of the name.
-luni = src.parents[3] / 'luni' / 'src' / 'main' / 'java'
+# A class of libcore's own (luni: android.system.Os, libcore.io; dalvik: dalvik.system) where OpenJDK's tree (ojluni) has none of the name.
+trees = [src] + [src.parents[3] / tree / 'src' / 'main' / 'java' for tree in ('luni', 'dalvik')]
 for members in sorted(overlay.rglob('*.java.members')):
     rel = members.relative_to(overlay).with_suffix('')
-    text = ((src / rel) if (src / rel).exists() else (luni / rel)).read_text(encoding='utf-8')
+    text = next(tree / rel for tree in trees if (tree / rel).exists()).read_text(encoding='utf-8')
     # <Class>.java.replace: blocks of <<< old === new >>>, each old text found exactly once in the AOSP source (what
     # uses an API the SDK's android.jar does not have, made of public ones).
     edits = overlay / rel.with_name(rel.name + '.replace')
@@ -71,13 +71,23 @@ for stub in sorted(overlay.rglob('*.java.stub')):
 (out / 'stubs.arg').write_text('\n'.join(stubs), encoding='utf-8')
 PY
 CP="$(cygpath -m "$SDK/platforms/android-29/android.jar")"
+BOOT=()
 if [ -s "$OUT/stubs.arg" ]; then
   mkdir -p "$OUT/stubs"
   "$JDK/bin/javac" -source 8 -target 8 -encoding UTF-8 -nowarn -cp "$CP" -d "$(cygpath -m "$OUT/stubs")" "@$(cygpath -m "$OUT/stubs.arg")"
-  CP="$CP;$(cygpath -m "$OUT/stubs")"
+  # (Before the SDK's: what it hides of a class of its own is seen, dalvik.system.BaseDexClassLoader's constructor of buffers.)
+  CP="$(cygpath -m "$OUT/stubs");$CP"
+  # (And before the JDK's own, which javac has every java.* class of else: java.text.DateFormat's is24Hour.)
+  BOOT=("-Xbootclasspath/p:$(cygpath -m "$OUT/stubs")")
 fi
-"$JDK/bin/javac" -source 8 -target 8 -encoding UTF-8 -cp "$CP" -sourcepath "$(cygpath -m "$OUT/sourcepath")" -implicit:class -d "$(cygpath -m "$OUT/classes")" "@$(cygpath -m "$OUT/sources.arg")"
+"$JDK/bin/javac" -source 8 -target 8 -encoding UTF-8 "${BOOT[@]}" -cp "$CP" -sourcepath "$(cygpath -m "$OUT/sourcepath")" -implicit:class -d "$(cygpath -m "$OUT/classes")" "@$(cygpath -m "$OUT/sources.arg")"
 (cd "$OUT/classes" && "$JDK/bin/jar" cf ../classes.jar .)
 "$JDK/bin/java" -cp "$(cygpath -m "$SDK/build-tools/${MEGLER_BUILD_TOOLS_VERSION:-29.0.3}/lib/d8.jar")" com.android.tools.r8.D8 --release --min-api 26 --lib "$(cygpath -m "$SDK/platforms/android-29/android.jar")" --output "$(cygpath -m "$OUT/dex")" "$(cygpath -m "$OUT/classes.jar")"
+# (Nothing of the classes it replaces may be gone: ART's boot image is not made then.)
+DUMP="$SDK/build-tools/${MEGLER_BUILD_TOOLS_VERSION:-29.0.3}/dexdump.exe"
+ART="$ROOT/build/android9/root-art/framework"
+if [ -f "$DUMP" ] && [ -f "$ART/core-oj.jar" ]; then
+  python "$(cygpath -m "$ROOT/tools/libcore-overlay-check.py")" "$(cygpath -m "$DUMP")" "$(cygpath -m "$OUT/dex/classes.dex")" "$(cygpath -m "$ART/core-oj.jar")" "$(cygpath -m "$ART/core-libart.jar")"
+fi
 mv "$OUT/dex/classes.dex" "$DEX"
 echo "built build/libcore-overlay/megler-libcore.dex"

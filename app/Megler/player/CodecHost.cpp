@@ -2,11 +2,16 @@
 
 #include "player/CodecHost.h"
 
+#include "player/CodecWorker.h"
 #include "player/GfxHost.h"
+#include "player/PictureEncoder.h"
+#include "player/Room.h"
 #include "shell/Files.h"
 #include "shell/Platform.h"
 #include "shell/ShellLog.h"
 #include "shell/Strings.h"
+
+#include "../../../core/src/vpx/mg_vpx.h"
 
 #include <d3d10.h> // ID3D10Multithread
 #include <mfapi.h>
@@ -18,17 +23,18 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace megler::app {
 
 namespace {
 
-/// A delay-loaded DLL that is not there raises VcppException(ERROR_SEVERITY_ERROR,
-/// ERROR_MOD_NOT_FOUND or ERROR_PROC_NOT_FOUND) at the first call into it, as in MediaHost.cpp.
-/// (No C++ objects in these frames, for __try.)
-bool missingDll(DWORD code) { return code == 0xC06D007E || code == 0xC06D007F; }
+using codec::Worker;
+using codec::callLimit;
+using codec::missingDll;
 
 HRESULT startMediaFoundation() {
     __try {
@@ -46,8 +52,9 @@ HRESULT enumerate(const GUID* category, const MFT_REGISTER_TYPE_INFO* input, IMF
     }
 }
 
-/// Media Foundation, started once for the process (MFStartup counts; this is never undone).
-bool started() {
+} // namespace
+
+bool codec::started() {
     static std::once_flag once;
     static HRESULT result = E_FAIL;
     std::call_once(once, [] {
@@ -57,17 +64,35 @@ bool started() {
     return SUCCEEDED(result);
 }
 
+namespace {
+
+using codec::started;
+
+/// Not a kind of the core's: what an app's own decoder draws in memory (CodecHost::putPlanesThunk).
+const int kAppsOwn = -1;
+
 const char* kindName(int kind) {
+    if (kind == kAppsOwn) return "YV12";
     switch (kind) {
     case MEGLER_CODEC_H264: return "H.264";
     case MEGLER_CODEC_H265: return "H.265";
     case MEGLER_CODEC_AAC: return "AAC";
     case MEGLER_CODEC_MP3: return "MP3";
+    case MEGLER_CODEC_VP9: return "VP9";
+    case MEGLER_CODEC_VP8: return "VP8";
     default: return "?";
     }
 }
 
-bool isVideo(int kind) { return kind == MEGLER_CODEC_H264 || kind == MEGLER_CODEC_H265; }
+/// VP9 and VP8: libvpx's (core/src/vpx/mg_vpx.h), not Media Foundation's.
+bool isVpx(int kind) { return kind == MEGLER_CODEC_VP9 || kind == MEGLER_CODEC_VP8; }
+/// Those whose pictures the processor makes, and which are carried to the graphics processor from there.
+bool isCarried(int kind) { return isVpx(kind) || kind == kAppsOwn; }
+
+/// "an H.264 decoder", "a VP9 decoder": for the log.
+const char* article(int kind) { return isVpx(kind) ? "a" : "an"; }
+
+bool isVideo(int kind) { return kind == MEGLER_CODEC_H264 || kind == MEGLER_CODEC_H265 || isVpx(kind); }
 
 /// What MFTEnumEx is asked for a kind: the category and the compressed input type.
 bool inputOf(int kind, GUID& category, MFT_REGISTER_TYPE_INFO& input) {
@@ -116,85 +141,6 @@ Found decodersFor(int kind) {
     CoTaskMemFree(list);
     return found;
 }
-
-/// How long a decoder's call may take before it is given up on: a decoder that does not return from a call of Media
-/// Foundation's (the phone's HEVCVideoExtension did not, from its first sample) would otherwise hold the app's thread
-/// for ever. Far longer than any call takes that returns.
-constexpr std::chrono::milliseconds callLimit{8000};
-
-/// A thread in COM's multithreaded apartment that runs one piece of work at a time for whoever waits for it. A piece of
-/// work that has not returned within its limit is left to the thread, which is given up on: that run and every later
-/// one answer false at once, and the worker is never destroyed (its thread may yet come back to it). So what a piece of
-/// work uses must outlive the caller's wait: captured by value, or shared.
-class Worker {
-public:
-    Worker() : thread_([this] { loop(); }) {}
-    ~Worker() {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            quit_ = true;
-        }
-        wake_.notify_all();
-        thread_.join();
-    }
-    Worker(const Worker&) = delete;
-    Worker& operator=(const Worker&) = delete;
-
-    /// Runs `work` on the thread and returns true when it has run; false when it had not after `limit`, or when an
-    /// earlier run had not.
-    bool run(std::function<void()> work, std::chrono::milliseconds limit = callLimit) {
-        auto job = std::make_shared<Job>();
-        job->work = std::move(work);
-        std::unique_lock<std::mutex> lock(mutex_);
-        if (stuck_) return false;
-        idle_.wait(lock, [this] { return !job_ || stuck_; });
-        if (stuck_) return false;
-        job_ = job;
-        wake_.notify_all();
-        if (!done_.wait_for(lock, limit, [&job] { return job->finished; })) {
-            stuck_ = true;
-            idle_.notify_all();
-            return false;
-        }
-        return true;
-    }
-
-    bool stuck() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return stuck_;
-    }
-
-private:
-    struct Job {
-        std::function<void()> work;
-        bool finished = false;
-    };
-
-    void loop() {
-        const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        std::unique_lock<std::mutex> lock(mutex_);
-        for (;;) {
-            wake_.wait(lock, [this] { return quit_ || job_; });
-            if (quit_ && !job_) break;
-            std::shared_ptr<Job> job = job_;
-            lock.unlock();
-            job->work();
-            lock.lock();
-            job->finished = true;
-            job_ = nullptr;
-            done_.notify_all();
-            idle_.notify_one();
-        }
-        lock.unlock();
-        if (SUCCEEDED(com)) CoUninitialize();
-    }
-
-    std::mutex mutex_;
-    std::condition_variable wake_, done_, idle_;
-    std::shared_ptr<Job> job_;
-    bool quit_ = false, stuck_ = false;
-    std::thread thread_;
-};
 
 /// Decoders (by name) that did not return from a call (CodecHost::HungMark, a line each in LocalState\codec-hung.txt): on
 /// the phone HEVCVideoExtension never came back from its first ProcessOutput, and without the file every app would wait
@@ -445,6 +391,46 @@ private:
 const GUID kDxvaH264 = {0x1b81be68, 0xa0c7, 0x11d3, {0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73, 0xc5}};
 const GUID kDxvaHevcMain = {0x5b11d51b, 0x2f4c, 0x4452, {0xbc, 0xc3, 0x09, 0xf2, 0xa1, 0x16, 0x0c, 0xc0}};
 
+const GUID kDxvaVp9 = {0x463707f8, 0xa1d0, 0x4585, {0x87, 0x6d, 0x83, 0xaa, 0x6d, 0x60, 0xb8, 0x9e}};
+
+/// Every decoder the graphics processor's driver says it has (DXVA), by name, once in the log: what the phones' drivers
+/// have besides H.264's and H.265's -- VP9's, which Windows 10 Mobile has nothing of its own for -- is known from there.
+void sayProfiles(ID3D11VideoDevice* video) {
+    static std::once_flag once;
+    std::call_once(once, [video] {
+        static const struct {
+            GUID id;
+            const char* name;
+        } known[] = {
+            {kDxvaH264, "H.264"},
+            {{0x1b81be69, 0xa0c7, 0x11d3, {0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73, 0xc5}}, "H.264 with film grain"},
+            {kDxvaHevcMain, "H.265 Main"},
+            {{0x107af0e0, 0xef1a, 0x4d19, {0xab, 0xa8, 0x67, 0xa1, 0x63, 0x07, 0x3d, 0x13}}, "H.265 Main 10"},
+            {kDxvaVp9, "VP9"},
+            {{0xa4c749ef, 0x6ecf, 0x48aa, {0x84, 0x48, 0x50, 0xa7, 0xa1, 0x16, 0x5f, 0xf7}}, "VP9 of 10 bits"},
+            {{0x90b899ea, 0x3a62, 0x4705, {0x88, 0xb3, 0x8d, 0xf0, 0x4b, 0x27, 0x44, 0xe7}}, "VP8"},
+            {{0xb8be4ccb, 0xcf53, 0x46ba, {0x8d, 0x59, 0xd6, 0xb8, 0xa6, 0xda, 0x5d, 0x2a}}, "AV1"},
+            {{0xee27417f, 0x5e28, 0x4e65, {0xbe, 0xea, 0x1d, 0x26, 0xb5, 0x08, 0xad, 0xc9}}, "MPEG-2"},
+            {{0x86695f12, 0x340e, 0x4f04, {0x9f, 0xd3, 0x92, 0x53, 0xdd, 0x32, 0x74, 0x60}}, "MPEG-2 and MPEG-1"},
+            {{0x1b81bea3, 0xa0c7, 0x11d3, {0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73, 0xc5}}, "VC-1"},
+            {{0x1b81bea4, 0xa0c7, 0x11d3, {0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73, 0xc5}}, "VC-1 (2010)"},
+            {{0xefd64d74, 0xc9e8, 0x41d7, {0xa5, 0xe9, 0xe9, 0xb0, 0xe3, 0x9f, 0xa3, 0x19}}, "MPEG-4 Simple"},
+            {{0xed418a9f, 0x010d, 0x4eda, {0x9a, 0xe3, 0x9a, 0x65, 0x35, 0x8d, 0x8d, 0x2e}}, "MPEG-4 Advanced Simple"},
+        };
+        std::string names;
+        const UINT count = video->GetVideoDecoderProfileCount();
+        for (UINT i = 0; i < count; i++) {
+            GUID g = {};
+            if (FAILED(video->GetVideoDecoderProfile(i, &g))) continue;
+            const char* name = nullptr;
+            for (const auto& k : known)
+                if (k.id == g) name = k.name;
+            names += (names.empty() ? "" : ", ") + (name ? std::string(name) : format("{%08lX-%04X-%04X-%02X%02X-...}", g.Data1, g.Data2, g.Data3, g.Data4[0], g.Data4[1]));
+        }
+        shellLog::write(format("codec: the graphics processor's decoders, as its driver names them (DXVA): %s", names.empty() ? "none" : names.c_str()));
+    });
+}
+
 /// What a picture decoder may take, found once for each kind (CodecHost::limitsThunk).
 struct VideoLimits {
     bool known = false;  // false: Windows could not be asked (no Direct3D device at all)
@@ -463,6 +449,7 @@ const int kProbeSizes[][2] = {{1280, 720}, {1920, 1088}, {2560, 1440}, {3840, 21
 void probeDecoder(ID3D11Device* device, const GUID& profile, VideoLimits& out) {
     winrt::com_ptr<ID3D11VideoDevice> video;
     if (FAILED(device->QueryInterface(__uuidof(ID3D11VideoDevice), video.put_void())) || !video) return;
+    sayProfiles(video.get());
     bool there = false;
     const UINT count = video->GetVideoDecoderProfileCount();
     for (UINT i = 0; i < count && !there; i++) {
@@ -525,7 +512,8 @@ VideoLimits askWindows(int kind) {
     }
     found.known = true;
     describeDevice(device.get(), found);
-    if (gpuWanted()) probeDecoder(device.get(), kind == MEGLER_CODEC_H265 ? kDxvaHevcMain : kDxvaH264, found);
+    // (VP9 and VP8 are decoded by libvpx, on the processor, whatever the graphics processor has.)
+    if (gpuWanted() && !isVpx(kind)) probeDecoder(device.get(), kind == MEGLER_CODEC_H265 ? kDxvaHevcMain : kDxvaH264, found);
     return found;
 }
 
@@ -543,6 +531,61 @@ int adrenoNumber(const std::string& adapter) {
 /// The bytes of the textures pictures are turned into that are there now, every decoder's (GpuPool): what a held picture
 /// costs on the graphics processor, which on a phone is the phone's memory.
 std::atomic<int64_t> gPictureBytes{0};
+
+/// The way of a picture libvpx has decoded to the graphics processor: memory of the process's it is written into as NV12, and a texture
+/// Direct3D copies that into, which the video processor reads. (Written into one of three textures mapped in turn and copied from there, a
+/// picture of 720x1280 took 14 ms on the HP Elite x3 at 30 a second, one of 576x1024 9 to 11 at 60; so it takes 2 to 4, and 7 to 9.)
+///
+/// It is a texture to be drawn to. In one as a decoder makes its pictures in (up to 0.1.0.1014) that phone's driver (Adreno 530) left
+/// parts out of the copies: blocks of 32 by 16 in the upper left corner, and at many sizes all of the colours, so that a video was green
+/// all over (540x960, 854x480). What other drivers do with either is looked at as it is first used (Codec::comesOutWhole). The flag
+/// codec-carry-decoder: a decoder's to begin with, to compare.
+struct Uploads {
+    std::vector<uint8_t> written; // the picture's rows of brightness, `width` apart, and those of its colours behind them
+    winrt::com_ptr<ID3D11Texture2D> read;
+    int width = 0, height = 0;
+    bool decoders = false; // a decoder's texture after all: the driver has no NV12 one to be drawn to, or pictures do not come out whole of it
+
+    HRESULT make(ID3D11Device* device, int w, int h) {
+        static const bool flagged = files::exists(platform::localStateDirectory() + L"\\flags\\codec-carry-decoder");
+        if (read && w == width && h == height) return S_OK;
+        empty(decoders || flagged);
+        D3D11_TEXTURE2D_DESC desc = {};
+        desc.Width = UINT(w);
+        desc.Height = UINT(h);
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_NV12;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = decoders ? D3D11_BIND_DECODER : D3D11_BIND_RENDER_TARGET;
+        HRESULT hr = withRoom([&] { return device->CreateTexture2D(&desc, nullptr, read.put()); });
+        if (FAILED(hr) && !decoders) {
+            decoders = true;
+            desc.BindFlags = D3D11_BIND_DECODER;
+            read = nullptr;
+            hr = withRoom([&] { return device->CreateTexture2D(&desc, nullptr, read.put()); });
+        }
+        if (FAILED(hr)) {
+            empty(decoders);
+            return hr;
+        }
+        width = w;
+        height = h;
+        written.resize(size_t(w) * size_t(h) * 3 / 2);
+        return hr;
+    }
+
+    uint8_t* colours() { return written.data() + size_t(width) * size_t(height); }
+
+    /// What is written, into the texture. Under GfxHost's lock.
+    void bring(ID3D11DeviceContext* context) { context->UpdateSubresource(read.get(), 0, nullptr, written.data(), UINT(width), 0); }
+
+    void empty(bool as) {
+        *this = Uploads();
+        decoders = as;
+    }
+};
 
 /// How much of that there may be before a decoder's next pictures are read back instead: 64 MB below feature level 10_0
 /// (phones of 1 GB, whose apps get about 390 MB), 256 MB above. TikTok Lite holds a few pictures of each of two or three
@@ -600,7 +643,7 @@ struct GpuPool {
         desc.SampleDesc.Count = 1;
         desc.Usage = D3D11_USAGE_DEFAULT;
         desc.BindFlags = D3D11_BIND_RENDER_TARGET;
-        s.made = device->CreateTexture2D(&desc, nullptr, s.texture.put());
+        s.made = withRoom([&] { return device->CreateTexture2D(&desc, nullptr, s.texture.put()); });
         if (FAILED(s.made)) s.texture = nullptr;
         else gPictureBytes += bytes(w, h);
         return s;
@@ -645,6 +688,8 @@ struct CodecHost::Picture {
 struct CodecHost::Codec {
     int kind = 0;
     std::unique_ptr<Worker> worker;
+    mg_vpx* vpx = nullptr;           // VP9, VP8: libvpx's decoder, and its pictures' way to the graphics processor
+    Uploads uploads;
     winrt::com_ptr<IMFTransform> transform;
     winrt::com_ptr<IMFActivate> activation;
     megler_codec_format initialFormat = {};
@@ -709,6 +754,7 @@ struct CodecHost::Codec {
 
     ~Codec() {
         for (Picture* p : ready) delete p;
+        mg_vpx_close(vpx);
     }
 
     void fail(const std::string& what) {
@@ -769,12 +815,18 @@ struct CodecHost::Codec {
 
     /// The decoder given the graphics processor's device (gpuVideo()), where it takes one: it then decodes there (DXVA).
     /// Before its types are set, as Media Foundation asks. Else it decodes in software, as before, and `gpuWhy` says why.
-    void useGpu() {
+    void useGpu(const megler_codec_format& f) {
         gpu = gpuOff = softForLoss = false;
         video = nullptr;
         gpuWhy.clear();
         dropProcessor();
         if (!isVideo(kind) || !transform) return;
+        // (The Adreno 530 of an HP Elite x3 decodes nothing less than 64 wide or high: Media Foundation goes over to its software by itself, but only at a later
+        // key frame, and the pictures until then -- 8 of 20, and a thumbnail's only one -- were gone. In software from the first they all come.)
+        if (f.width > 0 && f.height > 0 && (f.width < 64 || f.height < 64)) {
+            gpuWhy = "pictures less than 64 across";
+            return;
+        }
         std::shared_ptr<GpuVideo> got = gpuVideo();
         if (!got) {
             // (GfxHost's device lost, a new one not made yet; or no drawing yet.)
@@ -892,6 +944,28 @@ struct CodecHost::Codec {
         return inputViews.back().view.get();
     }
 
+    /// Whether a picture may be held on the graphics processor, as a copy of its own there in B8G8R8A8: said once where not.
+    bool roomOnGpu(const char* instead) {
+        // Below feature level 10_0 every picture held is a B8G8R8A8 copy of its own, four bytes a pixel, as on
+        // venetium-w10m: up to 1280x720 there (an app holds up to eight, 30 MB); larger ones are read back as NV12.
+        if (video->level < D3D_FEATURE_LEVEL_10_0 && size_t(visibleWidth) * size_t(visibleHeight) > size_t(1280) * 720) {
+            if (!bigSaid)
+                shellLog::write(format("codec: %s pictures of %dx%d are %s: at feature level 9_3 a copy of each held there would be %d MB", kindName(kind),
+                                       visibleWidth, visibleHeight, instead, visibleWidth * visibleHeight * 4 >> 20));
+            bigSaid = true;
+            return false;
+        }
+        if (gPictureBytes.load() + GpuPool::bytes(visibleWidth, visibleHeight) > pictureBudget(video->level)) {
+            // (The pictures held on the graphics processor, every decoder's, are as many as they may be: this one stays in
+            // memory, and the next goes there again once the app has let some go.)
+            if (!overBudget++)
+                shellLog::write(format("codec: %s (%s): pictures held on the graphics processor reached %lld MB: one is %s instead (said once)", kindName(kind),
+                                       name.c_str(), (long long)(gPictureBytes.load() >> 20), isCarried(kind) ? "kept in memory" : "read back"));
+            return false;
+        }
+        return true;
+    }
+
     /// A picture the decoder made on the graphics processor, turned into colour there, into a texture of the pool's, and
     /// queued as MEGLER_CODEC_GPU; the decoder's sample is let go as this returns. False where the sample is not on the
     /// graphics processor or that cannot be done: it is then read back as any other.
@@ -902,18 +976,25 @@ struct CodecHost::Codec {
         winrt::com_ptr<ID3D11Texture2D> texture;
         UINT slice = 0;
         if (!dxgi || FAILED(dxgi->GetResource(__uuidof(ID3D11Texture2D), texture.put_void())) || FAILED(dxgi->GetSubresourceIndex(&slice))) return false;
-        // (The video processor uses the immediate context: under GfxHost's lock, however the decoder's own calls are made.)
-        DeviceLock device(true);
-        const uint64_t from = nowNs();
-        struct Spent {
-            uint64_t& into;
-            uint64_t from;
-            ~Spent() { into += nowNs() - from; }
-        } spent{colourNs, from};
+        LONGLONG time = 0;
+        if (FAILED(sample->GetSampleTime(&time))) time = lastInputUs * 10;
+        return turnIntoColour(texture.get(), slice, time / 10);
+    }
+
+    /// A slice of any NV12 texture on `video`'s device turned into colour, into a texture of the pool's: `made`, the caller's. The caller
+    /// holds GfxHost's lock, however the decoder's own calls are made: the video processor uses the immediate context.
+    bool colour(ID3D11Texture2D* texture, UINT slice, GpuPool::Slot& made) {
         if (!videoProcessor()) return false;
         GpuVideo& g = *video;
-        ID3D11VideoProcessorInputView* input = inputView(texture.get(), slice);
+        ID3D11VideoProcessorInputView* input = inputView(texture, slice);
         GpuPool::Slot out = pool->take(g, visibleWidth, visibleHeight);
+        // (Given back wherever no picture is made of it. Each picture the driver refused a view for left its texture counted, and
+        // when all that may be there was counted so, every decoder's pictures were read back until the app ended.)
+        struct Back {
+            GpuPool& pool;
+            GpuPool::Slot& slot;
+            ~Back() { pool.give(std::move(slot)); }
+        } back{*pool, out};
         if (out.texture && (!out.view || out.madeFor != vpGeneration)) {
             D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC desc = {};
             desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
@@ -944,8 +1025,21 @@ struct CodecHost::Codec {
             gpuOff = true;
             return false;
         }
-        LONGLONG time = 0;
-        if (FAILED(sample->GetSampleTime(&time))) time = lastInputUs * 10;
+        made = std::move(out);
+        return true;
+    }
+
+    /// The same, queued as a picture (MEGLER_CODEC_GPU).
+    bool turnIntoColour(ID3D11Texture2D* texture, UINT slice, int64_t timeUs) {
+        DeviceLock device(true);
+        const uint64_t from = nowNs();
+        struct Spent {
+            uint64_t& into;
+            uint64_t from;
+            ~Spent() { into += nowNs() - from; }
+        } spent{colourNs, from};
+        GpuPool::Slot out;
+        if (!colour(texture, slice, out)) return false;
         auto picture = std::make_unique<Picture>();
         picture->pool = pool;
         picture->slot = std::move(out);
@@ -956,14 +1050,184 @@ struct CodecHost::Codec {
         p.height = visibleHeight;
         p.matrix = matrix;
         p.full_range = fullRange;
-        p.time_us = time / 10;
+        p.time_us = timeUs;
         if (!pictures++)
-            shellLog::write(format("codec: the first %s picture from %s, %dx%d on the graphics processor (decoded %dx%d, slice %u of the decoder's texture), at %lld ms",
-                                   kindName(kind), name.c_str(), visibleWidth, visibleHeight, frameWidth, frameHeight, slice, (long long)(time / 10000)));
+            shellLog::write(format("codec: the first %s picture from %s, %dx%d on the graphics processor (decoded %dx%d, %s), at %lld ms", kindName(kind),
+                                   name.c_str(), visibleWidth, visibleHeight, frameWidth, frameHeight,
+                                   isCarried(kind) ? "carried there" : format("slice %u of the decoder's texture", slice).c_str(), (long long)(timeUs / 1000)));
         gpuPictures++;
         std::lock_guard<std::mutex> lock(mutex);
         ready.push_back(picture.release());
         return true;
+    }
+
+    /// The device its pictures are carried to, taken when there is one (GfxHost's first drawing may come after the decoder's
+    /// first samples) and again after a loss; libvpx's own state is the processor's and stays.
+    void vpxDevice() {
+        if (gpu && video && !videoGone(*video)) return;
+        const bool had = gpu;
+        const unsigned from = video ? video->generation : 0;
+        gpu = false;
+        video = nullptr;
+        uploads = Uploads();
+        dropProcessor();
+        std::shared_ptr<GpuVideo> got = gpuVideo();
+        if (!got || !got->ok) return;
+        gpu = true;
+        gpuOff = false;
+        video = std::move(got);
+        if (had) shellLog::write(format("codec: %s (%s): its pictures go to the graphics processor's new device (device %u; %u is lost)", kindName(kind), name.c_str(),
+                                        video->generation, from));
+    }
+
+    /// A sample through libvpx, on its own threads; its picture carried to the graphics processor and turned into colour there,
+    /// as one decoded there is, or kept in memory as NV12.
+    bool pushVpx(const uint8_t* data, size_t size, int64_t timeUs) {
+        mg_vpx_picture pic = {};
+        bool shown = false;
+        vpxDevice();
+        lastInputUs = timeUs;
+        pushed++;
+        step = "libvpx";
+        if (!mg_vpx_decode(vpx, data, size, &pic, &shown)) {
+            fail(format("a sample of %zu bytes at %lld ms: %s", size, (long long)(timeUs / 1000), mg_vpx_error(vpx)));
+            return false;
+        }
+        if (!shown) return true;
+        if (visibleWidth && (pic.width != visibleWidth || pic.height != visibleHeight))
+            shellLog::write(format("codec: %s pictures are now %dx%d", kindName(kind), pic.width, pic.height));
+        cropX = cropY = 0;
+        visibleWidth = pic.width;
+        visibleHeight = pic.height;
+        frameWidth = (pic.width + 1) & ~1;
+        frameHeight = (pic.height + 1) & ~1;
+        if (vp && (matrix != pic.matrix || fullRange != pic.full_range)) dropProcessor();
+        matrix = pic.matrix;
+        fullRange = pic.full_range;
+        if (gpu && !gpuOff && roomOnGpu("kept in memory") && carry(pic, timeUs)) return true;
+
+        auto picture = std::make_unique<Picture>();
+        const size_t row = size_t(frameWidth), luma = row * size_t(frameHeight);
+        picture->copy.resize(luma + luma / 2);
+        mg_vpx_nv12(&pic, picture->copy.data(), int32_t(row), picture->copy.data() + luma, int32_t(row));
+        megler_codec_picture& p = picture->info;
+        p.format = MEGLER_CODEC_NV12;
+        p.width = visibleWidth;
+        p.height = visibleHeight;
+        p.data = picture->copy.data();
+        p.chroma = picture->copy.data() + luma;
+        p.stride = p.chroma_stride = int(row);
+        p.matrix = matrix;
+        p.full_range = fullRange;
+        p.time_us = timeUs;
+        if (!pictures++)
+            shellLog::write(format("codec: the first %s picture from %s, %dx%d in memory, at %lld ms", kindName(kind), name.c_str(), visibleWidth, visibleHeight,
+                                   (long long)(timeUs / 1000)));
+        std::lock_guard<std::mutex> lock(mutex);
+        ready.push_back(picture.release());
+        return true;
+    }
+
+    /// Whether pictures carried there in `uploads` come out whole on this device at this size: three of coloured squares are carried and
+    /// turned into colour, one after the other as a video's are, their colours moved on by one each time, and every second point of the last
+    /// looked at (the Adreno 530's driver had the first of a decoder's texture whole at some sizes, and left blocks out of the next). Once for
+    /// each size and kind of texture, some 30 ms; true where it could not be tried. Under GfxHost's lock.
+    bool comesOutWhole() {
+        enum { SQUARE = 64, EDGE = 3, APART = 60 };
+        static const uint8_t yuv[4][3] = {{81, 90, 240}, {41, 240, 110}, {210, 16, 146}, {235, 128, 128}}; // BT.601's red, blue, yellow and white
+        static const uint8_t bgr[4][3] = {{0, 0, 255}, {255, 0, 0}, {0, 255, 255}, {255, 255, 255}};
+        static std::map<std::tuple<int, int, bool>, bool> looked;
+        const auto key = std::make_tuple(frameWidth, frameHeight, uploads.decoders);
+        const auto known = looked.find(key);
+        if (known != looked.end()) return known->second;
+        int turn = 0;
+        const auto square = [&turn](int x, int y) { return (x / SQUARE + y / SQUARE * 2 + y / SQUARE / 2 + turn) & 3; };
+        GpuVideo& g = *video;
+        const uint64_t from = nowNs();
+        GpuPool::Slot out;
+        for (; turn < 3; turn++) {
+            for (int y = 0; y < frameHeight; y++) {
+                uint8_t* const row = uploads.written.data() + size_t(y) * size_t(frameWidth);
+                for (int x = 0; x < frameWidth; x += SQUARE) memset(row + x, yuv[square(x, y)][0], size_t(std::min(int(SQUARE), frameWidth - x)));
+            }
+            for (int y = 0; y < frameHeight / 2; y++) {
+                uint8_t* const row = uploads.colours() + size_t(y) * size_t(frameWidth);
+                for (int x = 0; x < frameWidth; x += 2) row[x] = yuv[square(x, y * 2)][1], row[x + 1] = yuv[square(x, y * 2)][2];
+            }
+            uploads.bring(g.immediate.get());
+            pool->give(std::move(out));
+            out = GpuPool::Slot();
+            if (!colour(uploads.read.get(), 0, out)) return !(vpEnumerator && !inputView(uploads.read.get(), 0));
+        }
+        turn--; // (the last one's colours)
+        D3D11_TEXTURE2D_DESC desc = {};
+        out.texture->GetDesc(&desc);
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        winrt::com_ptr<ID3D11Texture2D> back;
+        D3D11_MAPPED_SUBRESOURCE at = {};
+        int points = 0, wrong = 0;
+        if (SUCCEEDED(withRoom([&] { return g.device->CreateTexture2D(&desc, nullptr, back.put()); }))) {
+            g.immediate->CopyResource(back.get(), out.texture.get());
+            if (SUCCEEDED(g.immediate->Map(back.get(), 0, D3D11_MAP_READ, 0, &at))) {
+                for (int y = EDGE; y < visibleHeight - EDGE; y += 2) {
+                    if (y % SQUARE < EDGE || y % SQUARE >= SQUARE - EDGE) continue;
+                    const uint8_t* const row = static_cast<const uint8_t*>(at.pData) + size_t(y) * at.RowPitch;
+                    for (int x = EDGE; x < visibleWidth - EDGE; x += 2) {
+                        if (x % SQUARE < EDGE || x % SQUARE >= SQUARE - EDGE) continue;
+                        const uint8_t *const is = row + size_t(x) * 4, *const wants = bgr[square(x, y)];
+                        points++;
+                        if (abs(is[0] - wants[0]) > APART || abs(is[1] - wants[1]) > APART || abs(is[2] - wants[2]) > APART) wrong++;
+                    }
+                }
+                g.immediate->Unmap(back.get(), 0);
+            }
+        }
+        pool->give(std::move(out));
+        if (!points) return true;
+        shellLog::write(format("codec: pictures of %dx%d carried to the graphics processor in a texture %s come out %s (%d of the %d points looked at are not as they "
+                               "should be; %.0f ms)", frameWidth, frameHeight, uploads.decoders ? "as a decoder has them" : "to be drawn to", wrong ? "NOT WHOLE" : "whole", wrong,
+                               points, double(nowNs() - from) / 1e6));
+        return looked[key] = !wrong;
+    }
+
+    /// libvpx's picture, or an app's own, written into a texture and turned into colour from there (turnIntoColour). False where
+    /// that cannot be done.
+    bool carry(const mg_vpx_picture& pic, int64_t timeUs) {
+        GpuVideo& g = *video;
+        const uint64_t from = nowNs();
+        HRESULT hr = S_OK;
+        {
+            DeviceLock lock(true);
+            hr = uploads.make(g.device.get(), frameWidth, frameHeight);
+            if (SUCCEEDED(hr) && !comesOutWhole()) {
+                if (!uploads.decoders) {
+                    uploads.empty(true);
+                    hr = uploads.make(g.device.get(), frameWidth, frameHeight);
+                }
+                if (SUCCEEDED(hr) && !comesOutWhole()) {
+                    fail(format("pictures of %dx%d do not come out whole of this graphics processor's driver: kept in memory instead", frameWidth, frameHeight));
+                    uploads = Uploads();
+                    gpuOff = true;
+                    return false;
+                }
+            }
+        }
+        if (FAILED(hr)) {
+            fail(format("no NV12 texture of %dx%d to carry its pictures to the graphics processor in (0x%08X): kept in memory instead", frameWidth, frameHeight,
+                        unsigned(hr)));
+            videoFailed(&g, "a texture to carry pictures in", hr);
+            uploads = Uploads();
+            gpuOff = true;
+            return false;
+        }
+        // (Written without the lock: the views are drawn meanwhile.)
+        mg_vpx_nv12(&pic, uploads.written.data(), frameWidth, uploads.colours(), frameWidth);
+        DeviceLock lock(true);
+        uploads.bring(g.immediate.get());
+        colourNs += nowNs() - from;
+        return turnIntoColour(uploads.read.get(), 0, timeUs);
     }
 
     /// The first output type of this subtype the decoder offers, or null.
@@ -1237,25 +1501,7 @@ struct CodecHost::Codec {
             fail("a picture of a size the output type does not say, nor its buffer");
             return;
         }
-        if (gpu && !gpuOff && video) {
-            // Below feature level 10_0 every picture held is a B8G8R8A8 copy of its own, four bytes a pixel, as on
-            // venetium-w10m: up to 1280x720 there (an app holds up to eight, 30 MB); larger ones are read back as NV12.
-            if (video->level < D3D_FEATURE_LEVEL_10_0 && size_t(visibleWidth) * size_t(visibleHeight) > size_t(1280) * 720) {
-                if (!bigSaid)
-                    shellLog::write(format("codec: %s pictures of %dx%d are decoded on the graphics processor and read back: at feature level 9_3 a copy "
-                                           "of each held there would be %d MB",
-                                           kindName(kind), visibleWidth, visibleHeight, visibleWidth * visibleHeight * 4 >> 20));
-                bigSaid = true;
-            } else if (gPictureBytes.load() + GpuPool::bytes(visibleWidth, visibleHeight) > pictureBudget(video->level)) {
-                // (The pictures held on the graphics processor, every decoder's, are as many as they may be: this one is read
-                // back, and the next goes there again once the app has let some go.)
-                if (!overBudget++)
-                    shellLog::write(format("codec: %s (%s): pictures held on the graphics processor reached %lld MB: one is read back instead (said once)",
-                                           kindName(kind), name.c_str(), (long long)(gPictureBytes.load() >> 20)));
-            } else if (takeGpuPicture(sample)) {
-                return;
-            }
-        }
+        if (gpu && !gpuOff && video && roomOnGpu("decoded on the graphics processor and read back") && takeGpuPicture(sample)) return;
         auto picture = std::make_unique<Picture>();
         LONGLONG time = 0;
         if (FAILED(sample->GetSampleTime(&time))) time = lastInputUs * 10;
@@ -1437,7 +1683,10 @@ struct CodecHost::Codec {
                                "turning pictures into colour; every decoder's pictures there take %lld MB now%s",
                                kindName(kind), name.c_str(), double(now - timesFrom) * 1e-9, (unsigned long long)timesSamples, (unsigned long long)timesPictures,
                                (unsigned long long)timesGpu, double(callNs - std::min(callNs, colourNs)) * ms,
-                               gpu ? (lockDecoderCalls() ? " (holding the device's lock)" : " (not holding the device's lock)") : "", double(colourNs) * ms,
+                               vpx   ? " (its threads')"
+                               : gpu ? (lockDecoderCalls() ? " (holding the device's lock)" : " (not holding the device's lock)")
+                                     : "",
+                               double(colourNs) * ms,
                                (long long)(gPictureBytes.load() >> 20), read.c_str()));
         timesFrom = now;
         callNs = colourNs = timesSamples = timesPictures = timesGpu = 0;
@@ -1462,7 +1711,7 @@ struct CodecHost::Codec {
             transform = nullptr;
             return false;
         }
-        if (toGpu) useGpu();
+        if (toGpu) useGpu(initialFormat);
         bool ok = configure(initialFormat);
         if (!ok && gpu) {
             // (Set up for the graphics processor it would not be: in software, as at its opening.)
@@ -1500,7 +1749,7 @@ struct CodecHost::Codec {
 
     bool push(const uint8_t* data, size_t size, int64_t timeUs) {
         move();
-        if (!transform) { fail("no active decoder"); return false; }
+        if (!transform && !vpx) { fail("no active decoder"); return false; }
         const uint64_t from = nowNs(), picturesBefore = pictures, gpuBefore = gpuPictures;
         struct Said {
             Codec& c;
@@ -1513,6 +1762,7 @@ struct CodecHost::Codec {
                 c.sayTimes();
             }
         } said{*this, from, picturesBefore, gpuBefore};
+        if (vpx) return pushVpx(data, size, timeUs);
         // (A decoder on the graphics processor uses the device's immediate context, which Direct2D draws with too.)
         DeviceLock lock(gpu && lockDecoderCalls());
         winrt::com_ptr<IMFSample> sample;
@@ -1608,7 +1858,10 @@ megler_codec_host CodecHost::callbacks() {
     host.close = &closeThunk;
     host.read_picture = &readPictureThunk;
     host.show_picture = &showPictureThunk;
+    host.put_planes = &putPlanesThunk;
+    host.copy_picture = &copyPictureThunk;
     host.limits = &limitsThunk;
+    PictureEncoder::add(host);
     return host;
 }
 
@@ -1674,6 +1927,39 @@ CodecHost::HungMark CodecHost::hungAgain(const HungMark* was, const std::string&
     return m;
 }
 
+void codec::workThrew() noexcept {
+    try {
+        try {
+            throw;
+        } catch (const winrt::hresult_error& e) {
+            shellLog::write(format("codec: a piece of the work ended on an error of Windows' (0x%08X), and is as if it had done nothing", unsigned(e.code())));
+        } catch (const std::bad_alloc&) {
+            shellLog::write("codec: a piece of the work found no memory, and is as if it had done nothing");
+        } catch (const std::exception& e) {
+            shellLog::write(std::string("codec: a piece of the work ended on an exception, and is as if it had done nothing: ") + e.what());
+        } catch (...) {
+            shellLog::write("codec: a piece of the work ended on an exception, and is as if it had done nothing");
+        }
+    } catch (...) {
+        // (No memory for the line either.)
+    }
+}
+
+bool CodecHost::checkThrown() {
+    Worker worker;
+    int runs = 0;
+    const bool error = worker.run([&runs] {
+        runs++;
+        throw winrt::hresult_error(E_OUTOFMEMORY);
+    });
+    const bool none = worker.run([&runs] {
+        runs++;
+        throw std::bad_alloc();
+    });
+    const bool after = worker.run([&runs] { runs++; });
+    return error && none && after && runs == 3 && !worker.stuck();
+}
+
 bool CodecHost::checkCallLimit() {
     // Left as a stuck decoder's worker is: never destroyed.
     auto* worker = new Worker();
@@ -1692,6 +1978,7 @@ std::string CodecHost::summary() {
             const Found found = decodersFor(kind);
             *line += format("%s%s: %s", line->empty() ? "" : "; ", kindName(kind), found.names.empty() ? "none" : found.names[0].c_str());
         }
+        *line += format("; VP9, VP8: libvpx %s", mg_vpx_version());
     });
     return *line;
 }
@@ -1700,6 +1987,7 @@ bool CodecHost::supportsThunk(void*, int kind) {
     // Asked once for each kind by MediaCodecList, and kept: what Windows has does not change while an app runs.
     static std::mutex mutex;
     static int known[8] = {};
+    if (isVpx(kind)) return true; // (libvpx is in the package.)
     if (kind < 1 || kind > MEGLER_CODEC_MP3) return false;
     {
         std::lock_guard<std::mutex> lock(mutex);
@@ -1758,7 +2046,7 @@ megler_codec_limits CodecHost::decideLimits(const char* adapter, int featureLeve
     }
     megler_codec_limits l = {};
     if (!profile) {
-        // Decoded in software (Media Foundation's decoder without DXVA): what the processor of that class decodes.
+        // Decoded in software (Media Foundation's decoder without DXVA, libvpx): what the processor of that class decodes.
         l.max_width = softW, l.max_height = softH, l.max_rate = softRate, l.hardware = false;
         if (why) *why = format("in software, %s's class: %dx%d at %d", cls.c_str(), softW, softH, softRate);
         return l;
@@ -1782,9 +2070,9 @@ megler_codec_limits CodecHost::decideLimits(const char* adapter, int featureLeve
 bool CodecHost::limitsThunk(void*, int kind, megler_codec_limits* out) {
     // Asked once for each kind by MediaCodecList, and kept: the device's decoders do not change while an app runs.
     static std::mutex mutex;
-    static megler_codec_limits known[3] = {};
-    static bool asked[3] = {};
-    if (kind != MEGLER_CODEC_H264 && kind != MEGLER_CODEC_H265) return false;
+    static megler_codec_limits known[MEGLER_CODEC_VP8 + 1] = {};
+    static bool asked[MEGLER_CODEC_VP8 + 1] = {};
+    if (!isVideo(kind)) return false;
     {
         std::lock_guard<std::mutex> lock(mutex);
         if (asked[kind]) {
@@ -1813,6 +2101,13 @@ void* CodecHost::openThunk(void*, int kind, const megler_codec_format* asked) {
     codec->worker = std::make_unique<Worker>();
     auto ok = std::make_shared<bool>(false);
     Codec* c = codec.get();
+    if (isVpx(kind)) {
+        c->name = std::string("libvpx ") + mg_vpx_version();
+        c->vpx = mg_vpx_open(kind == MEGLER_CODEC_VP9, 0);
+        if (!c->vpx) return nullptr;
+        shellLog::write(format("codec: a %s decoder, %s, for %dx%d, on the processor", kindName(kind), c->name.c_str(), asked->width, asked->height));
+        return codec.release();
+    }
     // The format, and the configuration bytes it points at, the work's own: it may outlive this call.
     megler_codec_format wanted = *asked;
     auto config = std::make_shared<std::vector<uint8_t>>(asked->config, asked->config + (asked->config ? asked->config_size : 0));
@@ -1835,7 +2130,7 @@ void* CodecHost::openThunk(void*, int kind, const megler_codec_format* asked) {
             }
             c->transform = transform;
             c->failures = 0;
-            c->useGpu();
+            c->useGpu(wanted);
             *ok = c->configure(wanted);
             if (!*ok && c->gpu) {
                 // (Set up for the graphics processor it would not be: in software, as before.)
@@ -1942,7 +2237,7 @@ bool CodecHost::readPictureThunk(void*, void* picture, megler_codec_picture* out
             desc.SampleDesc.Count = 1;
             desc.Usage = D3D11_USAGE_STAGING;
             desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-            const HRESULT hr = g.device->CreateTexture2D(&desc, nullptr, s.put());
+            const HRESULT hr = withRoom([&] { return g.device->CreateTexture2D(&desc, nullptr, s.put()); });
             if (FAILED(hr)) {
                 s = nullptr;
                 videoFailed(&g, "allocating a decoded frame readback texture", hr);
@@ -1980,6 +2275,94 @@ int CodecHost::showPictureThunk(void*, void* picture, int textureId) {
     return GfxHost::shared().showVideoFrame(textureId, p->slot.texture.get(), p->info.width, p->info.height);
 }
 
+/// A picture an app's own decoder drew in memory, into a YV12 window of a view's: TikTok Lite's ByteVC1 draws all its videos'
+/// so. Carried to the graphics processor and turned into colours there as libvpx's are, by a codec of the window's own that has
+/// no decoder in it, and shown as the newest of the view's texture, under the views where they lie over it. The core turned
+/// each into colours on the processor before, and every one was a drawing of the whole window. 0 where it cannot be: the core
+/// does as it did.
+int CodecHost::putPlanesThunk(void*, void** keep, const megler_codec_planes* planes, int textureId) {
+    auto* c = static_cast<Codec*>(*keep);
+    if (!planes) {
+        *keep = nullptr;
+        if (c && c->pictures)
+            shellLog::write(format("codec: the window of the app's own decoder is gone after %llu pictures on the graphics processor, %.2f ms each to be carried there and turned into colours",
+                                   (unsigned long long)c->pictures, double(c->colourNs) / 1e6 / double(c->pictures)));
+        delete c;
+        return 0;
+    }
+    const int w = planes->width, h = planes->height;
+    if (textureId <= 0 || w <= 0 || h <= 0 || ((w | h) & 1) || !planes->y || !planes->u || !planes->v || planes->y_stride < w || planes->uv_stride < w / 2) return 0;
+    if (!c) {
+        c = new Codec();
+        c->kind = kAppsOwn;
+        c->name = "the app's own decoder";
+        *keep = c;
+    }
+    c->vpxDevice();
+    if (!c->gpu || c->gpuOff) return 0;
+    mg_vpx_picture pic = {};
+    pic.width = c->frameWidth = c->visibleWidth = w;
+    pic.height = c->frameHeight = c->visibleHeight = h;
+    pic.y = planes->y;
+    pic.u = planes->u;
+    pic.v = planes->v;
+    pic.y_stride = planes->y_stride;
+    pic.uv_stride = planes->uv_stride;
+    if (c->vp && c->matrix != planes->matrix) c->dropProcessor();
+    pic.matrix = c->matrix = planes->matrix;
+    if (!c->roomOnGpu("drawn from memory") || !c->carry(pic, 0)) return 0;
+    std::unique_ptr<Picture> picture;
+    {
+        std::lock_guard<std::mutex> lock(c->mutex);
+        if (c->ready.empty()) return 0;
+        picture.reset(c->ready.back());
+        c->ready.pop_back();
+    }
+    return showPictureThunk(nullptr, picture.get(), textureId);
+}
+
+/// A picture for a texture of ANGLE's device's, which has its keyed mutex free for this: opened on the picture's device, and the
+/// copy between the mutex's acquiring and its release, which is what puts the two devices' work in order.
+bool CodecHost::copyPictureThunk(void*, void* picture, void* shared) {
+    auto* p = static_cast<Picture*>(picture);
+    if (p->info.format != MEGLER_CODEC_GPU || !p->slot.texture || !p->video || !p->video->ok || !shared) return false;
+    GpuVideo& g = *p->video;
+    static std::atomic<int> said{0};
+    const uint64_t from = nowNs();
+    const char* step = "OpenSharedResource";
+    HRESULT hr;
+    {
+        DeviceLock lock(true);
+        winrt::com_ptr<ID3D11Texture2D> to;
+        winrt::com_ptr<IDXGIKeyedMutex> mutex;
+        hr = g.device->OpenSharedResource(shared, __uuidof(ID3D11Texture2D), to.put_void());
+        if (SUCCEEDED(hr)) {
+            D3D11_TEXTURE2D_DESC desc = {};
+            to->GetDesc(&desc);
+            mutex = to.try_as<IDXGIKeyedMutex>();
+            step = "the shared texture";
+            if (!mutex || int(desc.Width) != p->info.width || int(desc.Height) != p->info.height || desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) hr = E_INVALIDARG;
+        }
+        if (SUCCEEDED(hr)) {
+            step = "AcquireSync";
+            hr = mutex->AcquireSync(0, 200);
+        }
+        if (hr == S_OK) {
+            g.immediate->CopyResource(to.get(), p->slot.texture.get());
+            step = "ReleaseSync";
+            hr = mutex->ReleaseSync(0);
+        }
+    }
+    if (hr != S_OK) {
+        if (said++ < 4) shellLog::write(format("codec: a picture of %dx%d for the app's own OpenGL ES is read back: %s 0x%08X", p->info.width, p->info.height, step, unsigned(hr)));
+        return false;
+    }
+    if (said++ < 1)
+        shellLog::write(format("codec: pictures for the app's own OpenGL ES stay on the graphics processor (the first, %dx%d, copied in %.2f ms)", p->info.width, p->info.height,
+                               double(nowNs() - from) / 1e6));
+    return true;
+}
+
 bool CodecHost::pullSoundThunk(void*, void* codec, megler_codec_sound* sound) {
     auto* c = static_cast<Codec*>(codec);
     std::lock_guard<std::mutex> lock(c->mutex);
@@ -2003,7 +2386,8 @@ void CodecHost::closeThunk(void*, void* codec) {
     auto* c = static_cast<Codec*>(codec);
     if (c->worker->stuck()) {
         // Its worker's thread is still in the decoder: it and the decoder are left to it, not freed under it.
-        shellLog::write(format("codec: an %s decoder (%s) closed while a call of its had not returned: left as it is", kindName(c->kind), c->name.c_str()));
+        shellLog::write(format("codec: %s %s decoder (%s) closed while a call of its had not returned: left as it is", article(c->kind), kindName(c->kind),
+                               c->name.c_str()));
         return;
     }
     const bool ran = c->worker->run([c] {
@@ -2012,14 +2396,17 @@ void CodecHost::closeThunk(void*, void* codec) {
             c->transform->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
             c->transform->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
         }
-        shellLog::write(format("codec: an %s decoder (%s) closed after %llu samples, %llu pictures (%llu of them on the graphics processor), %llu blocks of "
+        shellLog::write(format("codec: %s %s decoder (%s) closed after %llu samples, %llu pictures (%llu of them on the graphics processor), %llu blocks of "
                                "sound, %llu failures",
-                               kindName(c->kind), c->name.c_str(), (unsigned long long)c->pushed, (unsigned long long)c->pictures,
+                               article(c->kind), kindName(c->kind), c->name.c_str(), (unsigned long long)c->pushed, (unsigned long long)c->pictures,
                                (unsigned long long)c->gpuPictures, (unsigned long long)c->blocks, (unsigned long long)c->failures));
         c->spare = nullptr;
         c->dropProcessor();
+        c->uploads = Uploads();
         c->transform = nullptr;
         c->activation = nullptr;
+        mg_vpx_close(c->vpx);
+        c->vpx = nullptr;
     });
     if (!ran) {
         c->gaveUp("closing it");

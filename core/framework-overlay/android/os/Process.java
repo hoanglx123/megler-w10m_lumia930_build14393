@@ -7,7 +7,8 @@
 // its start with "No supported ABIs found on this device" (package 270). And in myProcessName, which names the process of
 // the code that asks, as Application.getProcessName does (overlaid). And in setThreadPriority, which sets the calling
 // thread's priority (megler.Native.threadNice), or another thread's of the app (megler.Native.threadNiceOf), where the
-// original did nothing. And in killProcess, which ends nothing when
+// original did nothing. And in myTid, which is native code's gettid(), where the original numbered Java's threads by itself.
+// And in killProcess, which ends nothing when
 // Google Play services' own code asks it or the pid is not the process's, and otherwise ends the process without returning
 // and says who ended the app. And in myPid, isIsolated and killProcess for another process of the app's (megler.Processes:
 // Gecko's child processes, Chrome's renderers), which has a pid of its own and ends alone, and is isolated where its manifest
@@ -19,42 +20,28 @@ public class Process {
         THREAD_PRIORITY_URGENT_DISPLAY = -8, THREAD_PRIORITY_AUDIO = -16, THREAD_PRIORITY_URGENT_AUDIO = -19, THREAD_PRIORITY_FOREGROUND = -2;
     /* The app's, 4242, or for code of one of its other processes that process's own (megler.Processes.currentPid). */
     public static int myPid() { return megler.Processes.currentPid(); }
-    /** the calling thread id: one per thread, as gettid() gives (the main thread is the process id) */
-    public static int myTid() { long id = Thread.currentThread().getId(); return id == 1 ? 4242 : 4242 + (int) id; }
+    /** The calling thread's id, native code's gettid(): the main thread's is the process's (core/src/bionic/mg_bionic.h, mg_gthread_told_tid). */
+    public static int myTid() { return megler.Native.threadId(); }
     public static int myUid() { return 10100; }
     /* The calling thread's priority, as the host's after it (megler.Native.threadNice): an app's audio thread above the
-       shell's, as Android's. Another thread of the app's is found by the id myTid gives it, and set (megler.Native.threadNiceOf):
-       Facebook's threads raise its UI thread so, and its UI thread puts a helper in the background and back; none of it
-       was done before. An id that is no running thread's is passed by, as before. */
+       shell's, as Android's. Another thread of the app's by its id (megler.Native.threadNiceOf): Facebook's threads raise its
+       UI thread so, and its UI thread puts a helper in the background and back. An id that is no thread's is passed by. */
     public static void setThreadPriority(int p) { megler.Native.threadNice(p); }
     public static void setThreadPriority(int tid, int p) {
-        if (tid == myTid() || tid == 0) { megler.Native.threadNice(p); return; }
-        Thread t = threadOf(tid);
-        if (t != null) megler.Native.threadNiceOf(t, p);
+        if (tid == 0) megler.Native.threadNice(p);
+        else megler.Native.threadNiceOf(tid, p);
     }
-    /* The thread's priority as last set (0 where none was, or for an id that is no running thread's). */
-    public static int getThreadPriority(int tid) {
-        Thread t = tid == 0 || tid == myTid() ? Thread.currentThread() : threadOf(tid);
-        return t != null ? megler.Native.threadNiceGet(t) : 0;
-    }
-    /* The app's running thread of the id myTid gives it -- 4242 the main thread's, 4242 + its Java id another's -- or null. */
-    private static Thread threadOf(int tid) {
-        long id = tid == 4242 ? 1 : (long) tid - 4242;
-        if (id <= 0) return null;
-        ThreadGroup g = Thread.currentThread().getThreadGroup();
-        while (g != null && g.getParent() != null) g = g.getParent();
-        if (g == null) return null;
-        Thread[] all = new Thread[g.activeCount() + 32];
-        int n = g.enumerate(all, true);
-        for (int i = 0; i < n; i++) if (all[i] != null && all[i].getId() == id) return all[i];
-        return null;
-    }
+    /* The thread's priority as last set (0 where none was, or for an id that is no thread's). */
+    public static int getThreadPriority(int tid) { return megler.Native.threadNiceGet(tid == 0 ? myTid() : tid); }
     /*
      * Google Play services' own code in an app's process (megler.MicroG) ends what it takes for its own process to start again
      * with its modules changed (ChimeraModuleLdr: "Module config changed, forcing restart due to module ..."). On Android
      * that is GmsCore's process; here it is the app's, and WhatsApp closed under its first screen two seconds after Google
      * Play services had loaded a new module (690, a Lumia 650). Their call ends nothing here: the app goes on, and its next
-     * start has their new modules. A pid other than the process's names no process here. Who ends the app is in the log.
+     * start has their new modules. Nor does that of a module of theirs the app's client library has loaded, their loader of
+     * modules, which ends the app on Android too -- there they take new modules in as the phone lies unused, here as an app is
+     * opened: Via closed 8 s after its start on the HP Elite x3 (0.1.0.1020, DynamiteLoaderV2Impl: "Module config changed").
+     * A pid other than the process's names no process here. Who ends the app is in the log.
      *
      * The app's own call ends the process there and then and does not return, as Android's (a SIGKILL): the code after it
      * is written to never run. Returning from it, with the app only asked to finish, left libGDX's AndroidGraphics.pause
@@ -69,20 +56,36 @@ public class Process {
             android.util.Log.w("Megler", "Process.killProcess(" + pid + "): no process of that id here; nothing ended");
             return;
         }
-        if (megler.MicroG.calledByHosted()) {
+        if (megler.MicroG.calledByHosted() || megler.MicroG.calledByModule()) {
             android.util.Log.w("Megler", "Process.killProcess: Google Play services' own code ends their process to start them again; "
                 + "here that process is the app's, which goes on", new Throwable("asked here"));
             return;
         }
+        // (The app's main process, by another of the app's: that one goes on, and what it starts is what the app is started again for -- ProcessPhoenix 3's way.)
+        if (megler.Processes.mainKilled()) return;
         android.util.Log.i("Megler", "Process.killProcess: the app ends its process", new Throwable("asked here"));
         /*
          * (halt, not exit: no shutdown hooks, as a killed process runs none. Nor its native code's exit handlers, which halt
          * runs as Android's does: with the app's threads running on, a library's destructor of a thread still joinable had
-         * libc++ abort, and Bilibili concept, killed by its own crash reporter, ended with status 134, issue #141. Where
-         * another of the app's processes asks, halt ends that one, and the app goes on.)
+         * libc++ abort, and Bilibili concept, killed by its own crash reporter, ended with status 134, issue #141.)
          */
-        if (myPid() == 4242) megler.Native.killing();
+        megler.Installs.settle();   // (an APK the app has just handed over to be installed: its own update, as a rule)
+        megler.Native.killing();
         Runtime.getRuntime().halt(0);
+    }
+    /**
+     * A signal for a process of the app's: SIGNAL_KILL ends it, as killProcess does, and any other goes the way of kill(2), to whatever handler the app's own code has for it. None
+     * was sent until 2026-12-29: an app that ends itself so went on running.
+     */
+    public static void sendSignal(int pid, int signal) {
+        if (pid <= 0) return;
+        android.util.Log.i("Process", "Sending signal. PID: " + pid + " SIG: " + signal);
+        sendSignalQuiet(pid, signal);
+    }
+    public static void sendSignalQuiet(int pid, int signal) {
+        if (pid <= 0) return;
+        if (signal == SIGNAL_KILL) { killProcess(pid); return; }
+        try { android.system.Os.kill(pid, signal); } catch (android.system.ErrnoException e) { /* (Android's says nothing of it either) */ }
     }
     /* when the process started: the first use of this class, early in the app's start */
     private static final long START_NANOS = System.nanoTime(), START_ELAPSED = SystemClock.elapsedRealtime(), START_UPTIME = SystemClock.uptimeMillis();
@@ -240,8 +243,6 @@ public class Process {
     public static boolean readProcFile(java.lang.String p0, int[] p1, java.lang.String[] p2, long[] p3, float[] p4) { return false; }
     public static void readProcLines(java.lang.String p0, java.lang.String[] p1, long[] p2) {}
     public static void removeAllProcessGroups() {}
-    public static void sendSignal(int p0, int p1) {}
-    public static void sendSignalQuiet(int p0, int p1) {}
     public static boolean sendSignalToProcessGroup(int p0, int p1, int p2) { return false; }
     public static void setArgV0(java.lang.String p0) {}
     public static void setCanSelfBackground(boolean p0) {}

@@ -8,6 +8,8 @@
 #include "mg_host.h"
 #include "mg_host_names.h"
 
+#include <stdio.h>
+
 /* ------------------------------------------------------------------ files */
 
 /*
@@ -27,6 +29,196 @@ void mg_foreign_set(const mg_foreign *f)
 }
 
 bool mg_path_is_foreign(const char *path) { return path && !strncmp(path, MG_FOREIGN_PREFIX, sizeof(MG_FOREIGN_PREFIX) - 1); }
+
+/* ------------------------------------------------ what the files' calls cost (mg_host.h) */
+
+static struct {
+    volatile i32 n, under[16];
+    volatile i64 ns;
+} g_calls[MG_CALLS];
+
+static volatile i32 g_changes;
+
+u32 mg_path_changes(void) { return (u32)mg_atomic_add(&g_changes, 0); }
+static void changed(const char *path) { if (path && strstr(path, "flags")) mg_atomic_add(&g_changes, 1); }
+
+typedef struct kept_call { u64 began; u32 us, thread, entries; int kind; char what[100]; } kept_call;
+static kept_call *volatile g_keep;
+static u32 g_keep_most;
+static volatile i32 g_keep_n;
+
+void mg_host_calls_keep(u32 most)
+{
+    kept_call *k = (kept_call *)calloc(most, sizeof(*k));
+    if (g_keep || !k) { free(k); return; }
+    g_keep_most = most;
+    g_keep = k;
+}
+
+static void call_keep(int kind, u64 began, u64 took, const char *path, u32 entries)
+{
+    const size_t len = path ? strlen(path) : 0;
+    kept_call *k = g_keep;
+    const u32 i = (u32)mg_atomic_add(&g_keep_n, 1) - 1;
+    if (i >= g_keep_most) return;
+    k += i;
+    k->began = began;
+    k->us = (u32)(took / 1000);
+    k->thread = mg_thread_self_id();
+    k->kind = kind;
+    k->entries = entries;
+    snprintf(k->what, sizeof(k->what), "%s", len >= sizeof(k->what) ? path + len - sizeof(k->what) + 1 : path ? path : "");
+}
+
+bool mg_host_call_kept(u32 i, u32 *thread, char *out, size_t size)
+{
+    static const char *const kinds[MG_CALLS + 1] = { "stat", "stat of none", "open", "move", "sync", "list" };
+    const kept_call *k = g_keep;
+    if (!k || i >= g_keep_most || i >= (u32)mg_atomic_add(&g_keep_n, 0)) return false;
+    *thread = k[i].thread;
+    snprintf(out, size, "at %.1f ms, %.2f ms: %s %s", (double)(k[i].began - k[0].began) / 1e6, (double)k[i].us / 1e3, kinds[k[i].kind], k[i].what);
+    if (k[i].kind == MG_CALLS) {
+        const size_t at = strlen(out);
+        snprintf(out + at, size - at, ", %u in it", (unsigned)k[i].entries);
+    }
+    return true;
+}
+
+void mg_host_call_listed(const char *path, u64 began, u32 entries) { if (g_keep) call_keep(MG_CALLS, began, mg_time_monotonic_ns() - began, path, entries); }
+
+static void call_took(int kind, u64 began, const char *path)
+{
+    const u64 took = mg_time_monotonic_ns() - began;
+    u64 was, top = 8000;
+    int i = 0;
+    if (g_keep) call_keep(kind, began, took, path, 0);
+    while (i < 15 && took >= top) {
+        top *= 2;
+        i++;
+    }
+    mg_atomic_add(&g_calls[kind].n, 1);
+    mg_atomic_add(&g_calls[kind].under[i], 1);
+    do was = (u64)g_calls[kind].ns;
+    while ((u64)mg_atomic_cas64(&g_calls[kind].ns, (i64)was, (i64)(was + took)) != was);
+}
+
+void mg_host_call_costs(mg_call_cost out[MG_CALLS])
+{
+    int k, i;
+    for (k = 0; k < MG_CALLS; k++) {
+        out[k].n = (u32)g_calls[k].n;
+        for (i = 0; i < 16; i++) out[k].under[i] = (u32)g_calls[k].under[i];
+        out[k].ns = (u64)mg_atomic_cas64(&g_calls[k].ns, 0, 0);
+    }
+}
+
+/*
+ * What is opened most, and what took the longest; and what was asked about and is not there: the files of one folder with one ending counted together ("feedCache/*.mdlnodeconf"), some dozens of them; one more, when they are
+ * full, takes the place of the least. For the line of the files' calls (run/mg_cpu.c).
+ */
+enum { OPENED = 48, OPENED_NAME = 72 };
+typedef struct named_calls { char name[OPENED_NAME]; u32 n; u64 ns; } named_calls;
+static named_calls g_named[2][OPENED];
+static mg_lock g_opened_lock = MG_LOCK_INIT;
+
+static void named(int in_vain, const char *path, u64 ns)
+{
+    named_calls *const g_opened = g_named[in_vain];
+    char name[OPENED_NAME];
+    const char *file = strrchr(path, '/'), *folder = file, *ending;
+    int i, least = 0;
+    if (!file) return;
+    while (folder > path && folder[-1] != '/') folder--;
+    ending = strrchr(file, '.');
+    if (ending && ending > file + 1) snprintf(name, sizeof(name), "%.*s/*%s", (int)(file - folder), folder, ending);
+    else snprintf(name, sizeof(name), "%.*s/%s", (int)(file - folder), folder, file + 1);
+    if (!mg_lock_try(&g_opened_lock)) return;
+    for (i = 0; i < OPENED && strcmp(g_opened[i].name, name); i++)
+        if (g_opened[i].n < g_opened[least].n) least = i;
+    if (i == OPENED) {
+        i = least;
+        memcpy(g_opened[i].name, name, sizeof(name));
+        g_opened[i].n = 0;
+        g_opened[i].ns = 0;
+    }
+    g_opened[i].n++;
+    g_opened[i].ns += ns;
+    mg_lock_release(&g_opened_lock);
+}
+
+/* The first `most` of them by how often (or by how long they took in all, a twentieth of a second at the least), in words. Each is said once. */
+static size_t named_say(named_calls *of, bool long_ones, const char *what, char *out, size_t at, size_t size, int most)
+{
+    bool any = false;
+    while (most-- > 0 && at + OPENED_NAME + 60 < size) {
+        int i, k = 0;
+        for (i = 1; i < OPENED; i++) if (long_ones ? of[i].ns > of[k].ns : of[i].n > of[k].n) k = i;
+        if (!of[k].n || (long_ones && of[k].ns < 50000000ull)) break;
+        at += mg_put(out + at, size - at, "%s%s %u in %.2f s", any ? ", " : what, of[k].name, (unsigned)of[k].n, (double)of[k].ns / 1e9);
+        of[k].n = 0;
+        of[k].ns = 0;
+        any = true;
+    }
+    return at;
+}
+
+void mg_host_opened_most(char *out, size_t size, int most)
+{
+    size_t at;
+    out[0] = 0;
+    mg_lock_acquire(&g_opened_lock);
+    at = named_say(g_named[0], false, "", out, 0, size, most);
+    at = named_say(g_named[0], true, "; the longest of the others: ", out, at, size, most);
+    named_say(g_named[1], true, "; asked about in vain, the longest: ", out, at, size, most);
+    memset(g_named, 0, sizeof(g_named));
+    mg_lock_release(&g_opened_lock);
+}
+
+bool mg_path_stat(const char *path, mg_stat *st, int *err)
+{
+    const u64 began = mg_time_monotonic_ns();
+    const bool ok = mg_raw_path_stat(path, st, err);
+    call_took(ok ? MG_CALL_STAT : MG_CALL_STAT_NONE, began, path);
+    if (!ok && path) named(1, path, mg_time_monotonic_ns() - began);
+    return ok;
+}
+
+mg_file *mg_file_open(const char *path, int flags, int *err)
+{
+    const u64 began = mg_time_monotonic_ns();
+    mg_file *f = mg_raw_file_open(path, flags, err);
+    if (flags & (MG_O_CREATE | MG_O_TRUNC)) changed(path);
+    call_took(MG_CALL_OPEN, began, path);
+    if (path) named(0, path, mg_time_monotonic_ns() - began);
+    return f;
+}
+
+bool mg_file_sync(mg_file *f)
+{
+    const u64 began = mg_time_monotonic_ns();
+    const bool ok = mg_raw_file_sync(f);
+    call_took(MG_CALL_SYNC, began, NULL);
+    return ok;
+}
+
+bool mg_path_remove(const char *path, int *err)
+{
+    const u64 began = mg_time_monotonic_ns();
+    const bool ok = mg_raw_path_remove(path, err);
+    changed(path);
+    call_took(MG_CALL_MOVE, began, path);
+    return ok;
+}
+
+bool mg_path_rename(const char *from, const char *to, int *err)
+{
+    const u64 began = mg_time_monotonic_ns();
+    const bool ok = mg_raw_path_rename(from, to, err);
+    changed(from);
+    changed(to);
+    call_took(MG_CALL_MOVE, began, to);
+    return ok;
+}
 
 /* ------------------------------------------------ names Windows refuses (mg_host.h) */
 
@@ -165,10 +357,13 @@ bool mg_foreign_rename(const char *from, const char *to, int *err)
 
 bool mg_path_mkdirs(const char *path)
 {
-    char *t = mg_strdup(path);
-    char *p;
+    char *t, *p;
     mg_stat st;
     bool ok;
+    /* (There already, as most are at every start but an app's first: one question, not one for each folder on the way, each a
+       millisecond and more on a BlackBerry.) */
+    if (mg_path_stat(path, &st, NULL) && st.is_dir) return true;
+    t = mg_strdup(path);
     for (p = t + 1; *p; p++) {
         if (*p != '/' && *p != '\\') continue;
         /* "C:/" is not something to create. */
@@ -183,6 +378,15 @@ bool mg_path_mkdirs(const char *path)
     return ok;
 }
 
+#if !defined(__QNXNTO__)
+/* (BlackBerry 10's: mg_host_posix.c.) */
+bool mg_file_map_own(mg_file *f, u64 offset, size_t size, void *at)
+{
+    (void)f; (void)offset; (void)size; (void)at;
+    return false;
+}
+#endif
+
 u8 *mg_file_read_all(const char *path, size_t *size)
 {
     mg_file *f = mg_file_open(path, MG_O_READ, NULL);
@@ -194,7 +398,9 @@ u8 *mg_file_read_all(const char *path, size_t *size)
         mg_file_close(f);
         return NULL;
     }
-    buf = (u8 *)mg_alloc((size_t)st.size + 1);
+    /* (Not made zero first: it is all written now.) */
+    buf = (u8 *)malloc((size_t)st.size + 1);
+    if (!buf) buf = (u8 *)mg_alloc((size_t)st.size + 1);
     while (got < (size_t)st.size) {
         i64 r = mg_file_read(f, buf + got, (size_t)st.size - got, NULL);
         if (r <= 0) break;

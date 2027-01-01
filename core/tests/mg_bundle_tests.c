@@ -382,8 +382,11 @@ static void test_app_bundle(const char *java_dir, const char *scratch, const cha
         CHECK(has_name(names, n, k_kept[i]));
         path = mg_sprintf("%s/split_%s.apk", splits, k_kept[i]);
         CHECK(exists(path));
+        /* (A split has no name of the app's: megler_apk_label.) */
+        CHECK(!megler_apk_label(path, text, sizeof(text)) && !text[0]);
         free(path);
     }
+    CHECK(megler_apk_label(apk, text, sizeof(text)) && text[0]);
     /* Left out by their names, without being unpacked: the other processors, the third density, the third language. */
     n = names_in(json ? json : "{}", "leftOut", names, 32);
     joined(names, n, text, sizeof(text));
@@ -539,6 +542,13 @@ static void test_engine_app_as(const char *java_dir, const char *scratch, const 
         char want[64];
         snprintf(want, sizeof(want), "\"engine\":\"%s\"", engine);
         CHECK(report && strstr(report, want) && strstr(report, "\"runnable\":true") && strstr(report, note) && (!note2 || strstr(report, note2)));
+    }
+    /* Its name alone is the report's (megler_apk_label). */
+    {
+        char name[200], want[220];
+        CHECK(megler_apk_label(apk, name, sizeof(name)) && name[0]);
+        snprintf(want, sizeof(want), "\"label\":\"%s\"", name);
+        CHECK(report && strstr(report, want));
     }
     megler_free(report);
     /* And whether the native code of the app's ABI has Flutter's engine (mg_apk_info.flutter: drivers/mg_java_compat.c). */
@@ -877,6 +887,45 @@ static void test_big_library(const char *java_dir, const char *scratch)
         mg_path_remove(apk, NULL);
         free(apk);
     }
+    /* An app with native libraries and no activity at all (gsfstand.apk, which has providers alone, and this one's library): it is told that, not that Java is not run here. */
+    {
+        char *apk = mg_sprintf("%s/no-activity.apk", dir), *bare = mg_sprintf("%s/gsfstand.apk", java_dir);
+        const mg_zip_entry *lib = mg_zip_find(&src, "lib/armeabi-v7a/libnatives.so");
+        mg_zip from_bare;
+        zip_out z;
+        int ferr = 0;
+        memset(&z, 0, sizeof(z));
+        if (lib && mg_zip_open(&from_bare, bare, err, sizeof(err))) {
+            z.f = mg_file_open(apk, MG_O_WRITE | MG_O_CREATE | MG_O_TRUNC, &ferr);
+            CHECK(z.f != NULL);
+            if (z.f) {
+                size_t n = 0;
+                u8 *data;
+                memset(&names, 0, sizeof(names));
+                mg_zip_each(&from_bare, "", name_seen, &names);
+                for (i = 0; i < names.n; i++) {
+                    const mg_zip_entry *e = mg_zip_find(&from_bare, names.names[i]);
+                    data = e ? mg_zip_read(&from_bare, e, 64u << 20, &n) : NULL;
+                    if (data) zip_add(&z, names.names[i], data, (u32)n);
+                    free(data);
+                }
+                data = mg_zip_read(&src, lib, 64u << 20, &n);
+                if (data) zip_add(&z, "lib/armeabi-v7a/libnatives.so", data, (u32)n);
+                free(data);
+                zip_end(&z);
+                memset(&info, 0, sizeof(info));
+                if (mg_apk_read_info(apk, &info)) {
+                    say("  with a library and no activity to start: %s, %s", info.engine, info.runnable ? "runnable" : info.reason);
+                    CHECK(!strcmp(info.engine, "unknown") && !info.runnable && strstr(info.reason, "has no activity to start"));
+                    mg_apk_info_free(&info);
+                } else CHECK(false);
+            }
+            mg_zip_close(&from_bare);
+        } else CHECK(false);
+        mg_path_remove(apk, NULL);
+        free(apk);
+        free(bare);
+    }
     mg_zip_close(&src);
     mg_path_rmdir(dir, NULL);
 done:
@@ -901,6 +950,14 @@ static void test_odd_bundles(const char *java_dir, const char *scratch)
     CHECK(report && strstr(report, "\"runnable\":true") && strstr(report, "only the base of an app that comes in several APKs") && strstr(report, "\"hasIcon\":false"));
     CHECK(report && !strstr(report, "\"splits\""));
     megler_free(report);
+    /* A file that is no APK has no name, nor one that is not there. */
+    {
+        char name[200] = "?";
+        CHECK(megler_apk_label(base, name, sizeof(name)) && name[0]);
+        CHECK(!megler_apk_label(xapk, name, sizeof(name)) && !name[0]);
+        snprintf(name, sizeof(name), "?");
+        CHECK(!megler_apk_label("not/there.apk", name, sizeof(name)) && !name[0]);
+    }
 
     /* Damaged: the first half of the .xapk, which has no central directory. */
     bundle = mg_sprintf("%s/damaged.xapk", dir);
@@ -1351,10 +1408,296 @@ static bool data_zip_has(const char *storage, const char *rel, const char *name)
     return same;
 }
 
+/* Whether one of the app's private files waits for its next start in the shared storage, with `name` as its bytes. */
+static bool data_zip_private_has(const char *storage, const char *rel, const char *name)
+{
+    char *path = mg_sprintf("%s/put-data/com.example.data/%s", storage, rel);
+    size_t size = 0;
+    u8 *bytes = mg_file_read_all(path, &size);
+    bool same = bytes && size == strlen(name) && !memcmp(bytes, name, size);
+    if (!same) say("  not as written: %s", path);
+    free(bytes);
+    free(path);
+    return same;
+}
+
+/* ------------------------------------------------- whom an APK says it is signed by */
+
+/* Bytes put one after another; a length that stands before a run of them is filled in once the run is there. */
+typedef struct sig_bytes {
+    u8 b[8192];
+    u32 n;
+} sig_bytes;
+
+static void sb_put(sig_bytes *s, const void *p, u32 n)
+{
+    if (s->n + n > sizeof(s->b)) return;
+    memcpy(s->b + s->n, p, n);
+    s->n += n;
+}
+static void sb_32(sig_bytes *s, u32 v)
+{
+    u8 x[4];
+    put32(x, v);
+    sb_put(s, x, 4);
+}
+/* A 32-bit length, as the APK Signing Block has them: what follows until sb_close. */
+static u32 sb_open(sig_bytes *s)
+{
+    sb_32(s, 0);
+    return s->n;
+}
+static void sb_close(sig_bytes *s, u32 from) { put32(s->b + from - 4, s->n - from); }
+/* A DER element, its length in two bytes. */
+static u32 sb_der(sig_bytes *s, u8 tag)
+{
+    const u8 h[4] = { tag, 0x82, 0, 0 };
+    sb_put(s, h, 4);
+    return s->n;
+}
+static void sb_der_end(sig_bytes *s, u32 from)
+{
+    s->b[from - 2] = (u8)((s->n - from) >> 8);
+    s->b[from - 1] = (u8)(s->n - from);
+}
+
+/* A certificate of the test: "0", a length and its name's letters. `name` may be two joined by '+', a chain's. */
+static void sig_cert(sig_bytes *s, const char *name)
+{
+    const u8 h[2] = { 0x30, (u8)strlen(name) };
+    const u32 at = sb_open(s);
+    sb_put(s, h, 2);
+    sb_put(s, name, (u32)strlen(name));
+    sb_close(s, at);
+}
+
+/*
+ * A signer, of scheme v2 (max 0) or v3 for the Androids from `min` to `max`: its certificates' chain, and for v3 those the app
+ * had before (`past`, a letter each, their flags 1, 2, 3...), with an attribute of another kind before them.
+ */
+static void sig_signer(sig_bytes *s, const char *cert, const char *issuer, u32 min, u32 max, const char *past)
+{
+    const u32 signer = sb_open(s), data = sb_open(s);
+    u32 at = sb_open(s), i;
+    sb_32(s, 0x0103);                                          /* (the digests: whatever stands there) */
+    sb_close(s, at);
+    at = sb_open(s);
+    sig_cert(s, cert);
+    if (issuer) sig_cert(s, issuer);
+    sb_close(s, at);
+    if (max) {
+        sb_32(s, min);
+        sb_32(s, max);
+    }
+    at = sb_open(s);
+    if (max) {
+        u32 a = sb_open(s);
+        sb_32(s, 0x559f8b02u);
+        sb_32(s, 33);
+        sb_close(s, a);
+        if (past) {
+            a = sb_open(s);
+            sb_32(s, 0x3ba06f8cu);
+            sb_32(s, 1);
+            for (i = 0; past[i]; i++) {
+                const char one[2] = { past[i], 0 };
+                const u32 level = sb_open(s), of = sb_open(s);
+                sig_cert(s, one);
+                sb_32(s, 0x0103);
+                sb_close(s, of);
+                sb_32(s, i + 1);
+                sb_32(s, 0x0103);
+                sb_32(s, 0);
+                sb_close(s, level);
+            }
+            sb_close(s, a);
+        }
+    }
+    sb_close(s, at);
+    sb_close(s, data);
+    sb_32(s, 0);                                               /* (no signatures, no key: nothing here verifies them) */
+    sb_32(s, 0);
+    sb_close(s, signer);
+}
+
+/* One of the block's pairs, `id` and the signers put by `sig_signer` between the two calls. */
+static u32 sig_pair(sig_bytes *s, u32 id)
+{
+    sb_32(s, 0);
+    sb_32(s, 0);
+    sb_32(s, id);
+    return sb_open(s);
+}
+static void sig_pair_end(sig_bytes *s, u32 from)
+{
+    sb_close(s, from);
+    put32(s->b + from - 16, s->n - from + 8);                  /* (the pair's length: the id, the signers' and the signers) */
+}
+
+/* A ZIP of one entry signed with that block (its pairs), or by `file`, a signature file under META-INF; what the core says of it. */
+static char *sig_said(const char *path, const sig_bytes *pairs, const sig_bytes *file)
+{
+    zip_out z;
+    int ferr = 0;
+    memset(&z, 0, sizeof(z));
+    z.f = mg_file_open(path, MG_O_WRITE | MG_O_CREATE | MG_O_TRUNC, &ferr);
+    if (!z.f) return NULL;
+    zip_add(&z, "classes.dex", (const u8 *)"dex", 3);
+    if (file) zip_add(&z, "META-INF/services/x.RSA", (const u8 *)"no signature", 12);
+    if (file) zip_add(&z, "META-INF/CERT.RSA", file->b, file->n);
+    if (pairs) {
+        u8 size[8] = { 0 };
+        put32(size, pairs->n + 24);
+        zip_write(&z, size, 8);
+        zip_write(&z, pairs->b, pairs->n);
+        zip_write(&z, size, 8);
+        zip_write(&z, "APK Sig Block 42", 16);
+    }
+    zip_end(&z);
+    return mg_apk_signers(path);
+}
+
+/* A certificate as DER has it as far as anything here reads it: a serial number, an algorithm, an issuer and what follows. */
+static void sig_x509(sig_bytes *s, u8 serial, const char *issuer)
+{
+    const u8 number[3] = { 0x02, 1, serial }, version[5] = { 0xa0, 3, 0x02, 1, 2 };
+    const u32 cert = sb_der(s, 0x30), tbs = sb_der(s, 0x30);
+    u32 at;
+    sb_put(s, version, 5);
+    sb_put(s, number, 3);
+    at = sb_der(s, 0x30);
+    sb_der_end(s, at);
+    at = sb_der(s, 0x30);
+    sb_put(s, issuer, (u32)strlen(issuer));
+    sb_der_end(s, at);
+    at = sb_der(s, 0x30);
+    sb_put(s, "valid", 5);
+    sb_der_end(s, at);
+    sb_der_end(s, tbs);
+    sb_der_end(s, cert);
+}
+
+/*
+ * Whom an APK is signed by, for the other apps' descriptions (mg_apk_signers; the framework's megler.ApkSigner reads the app's own
+ * alike, the data app's step apk-signers): as Android 14 reads it -- one certificate for each signer, the first of its chain; the
+ * signer scheme v3.1 or v3 has for this Android, with the certificates the app had before its key was replaced.
+ */
+static void test_apk_signers(const char *scratch)
+{
+    char *path = mg_sprintf("%s/signed.apk", scratch), *said;
+    sig_bytes *s = (sig_bytes *)calloc(1, sizeof(*s));
+    u32 at;
+    say("whom an APK says it is signed by");
+
+    said = sig_said(path, NULL, NULL);
+    CHECK(said && strstr(said, "\"certificates\":[]}"));
+    megler_free(said);
+
+    /* v2: two signers, the first with a chain: the chain's second is no signer. */
+    at = sig_pair(s, 0x7109871au);
+    sig_signer(s, "A", "R", 0, 0, NULL);
+    sig_signer(s, "B", NULL, 0, 0, NULL);
+    sig_pair_end(s, at);
+    said = sig_said(path, s, NULL);
+    CHECK(said && strstr(said, "\"certificates\":[\"300141\",\"300142\"],\"signature_scheme\":2}"));
+    megler_free(said);
+
+    /* v3 beside it, its key replaced twice (Google Play Store's is so, once): the one in use, and all it has had. */
+    at = sig_pair(s, 0xf05368c0u);
+    sig_signer(s, "C", NULL, 24, 27, NULL);
+    sig_signer(s, "N", NULL, 28, 0x7fffffff, "OMN");
+    sig_pair_end(s, at);
+    said = sig_said(path, s, NULL);
+    CHECK(said && strstr(said, "\"certificates\":[\"30014e\"],\"signature_scheme\":3,\"certificate_history\":[{\"certificate\":\"30014f\",\"flags\":1},"
+                               "{\"certificate\":\"30014d\",\"flags\":2},{\"certificate\":\"30014e\",\"flags\":3}]}"));
+    megler_free(said);
+
+    /* Replaced from Android 13 on (v3.1), as Facebook's and WhatsApp's: v3's own signer is for the older ones. */
+    s->n = 0;
+    at = sig_pair(s, 0xf05368c0u);
+    sig_signer(s, "O", NULL, 24, 32, NULL);
+    sig_pair_end(s, at);
+    at = sig_pair(s, 0x1b93ad61u);
+    sig_signer(s, "N", NULL, 33, 0x7fffffff, "ON");
+    sig_pair_end(s, at);
+    said = sig_said(path, s, NULL);
+    CHECK(said && strstr(said, "\"certificates\":[\"30014e\"],\"signature_scheme\":3,\"certificate_history\":[{\"certificate\":\"30014f\",\"flags\":1},"
+                               "{\"certificate\":\"30014e\",\"flags\":2}]}"));
+    megler_free(said);
+
+    /* v3.1 for an Android to come: v3's; and a history that does not end with the one in use is none. */
+    s->n = 0;
+    at = sig_pair(s, 0x1b93ad61u);
+    sig_signer(s, "N", NULL, 36, 0x7fffffff, "ON");
+    sig_pair_end(s, at);
+    at = sig_pair(s, 0xf05368c0u);
+    sig_signer(s, "O", NULL, 24, 35, "ON");
+    sig_pair_end(s, at);
+    said = sig_said(path, s, NULL);
+    CHECK(said && strstr(said, "\"certificates\":[\"30014f\"],\"signature_scheme\":3}"));
+    megler_free(said);
+
+    /* A block cut short, and one of nonsense, are no signature and no fault. */
+    s->n = 60;
+    said = sig_said(path, s, NULL);
+    CHECK(said && strstr(said, "\"certificates\":[]}"));
+    megler_free(said);
+    memset(s->b, 0xee, sizeof(s->b));
+    said = sig_said(path, s, NULL);
+    CHECK(said && strstr(said, "\"certificates\":[]}"));
+    megler_free(said);
+
+    /* A v1 signature file with its signer's certificate after its issuer's: the one the file's SignerInfo names. */
+    {
+        static const u8 signed_data[11] = { 0x06, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02 }, one[3] = { 0x02, 1, 1 }, serial[3] = { 0x02, 1, 7 };
+        u32 info, wrapped, data, certs, signers, signer, named, issuer;
+        s->n = 0;
+        info = sb_der(s, 0x30);
+        sb_put(s, signed_data, 11);
+        wrapped = sb_der(s, 0xa0);
+        data = sb_der(s, 0x30);
+        sb_put(s, one, 3);
+        sb_der_end(s, sb_der(s, 0x31));
+        sb_der_end(s, sb_der(s, 0x30));
+        certs = sb_der(s, 0xa0);
+        sig_x509(s, 7, "Root");
+        at = s->n;
+        sig_x509(s, 7, "Maker");
+        sb_der_end(s, certs);
+        signers = sb_der(s, 0x31);
+        signer = sb_der(s, 0x30);
+        sb_put(s, one, 3);
+        named = sb_der(s, 0x30);
+        issuer = sb_der(s, 0x30);
+        sb_put(s, "Maker", 5);
+        sb_der_end(s, issuer);
+        sb_put(s, serial, 3);
+        sb_der_end(s, named);
+        sb_der_end(s, signer);
+        sb_der_end(s, signers);
+        sb_der_end(s, data);
+        sb_der_end(s, wrapped);
+        sb_der_end(s, info);
+        said = sig_said(path, NULL, s);
+        {
+            char want[260] = "\"certificates\":[\"";
+            u32 i, n = (u32)strlen(want);
+            for (i = at; i < certs + (u32)(s->b[certs - 2] << 8 | s->b[certs - 1]) && n + 3 < sizeof(want); i++, n += 2) snprintf(want + n, 3, "%02x", s->b[i]);
+            CHECK(said && strstr(said, want) && strstr(said, "\"],\"signature_scheme\":1}") && !strstr(said, "526f6f74"));
+        }
+        megler_free(said);
+    }
+    free(s);
+    remove(path);
+    free(path);
+}
+
 /*
  * megler_data_zip_install, the app page's Install Data from ZIP: where each file of a ZIP goes in the app's own storage, a
  * ZIP of one folder (a game's files, as GTA: Vice City's come: "Grand Theft Auto Vice City/Audio/sfx.RAW") without that
- * folder, and nothing written outside the app's storage whatever the names say.
+ * folder, the app's private files (data/data/<package>, data/user/0/<package>, and the folders only they are in under
+ * Android/data/<package>) left for its next start (mg_storage_tests.c, test_put_data), and nothing written outside the app's
+ * storage whatever the names say.
  */
 static void test_data_zip(const char *scratch)
 {
@@ -1364,7 +1707,10 @@ static void test_data_zip(const char *scratch)
     static const char *const whole[] = { "Android/obb/com.example.data/patch.3.com.example.data.obb", "com.example.data/files/save.dat",
                                          "sdcard/Android/data/com.example.data/files/x.bin", "files/y.bin", "loose.txt",
                                          "obb/com.example.data/main.1.obb", "/abs.txt", "a\\..\\..\\b.txt", "Android/data/com.other/z.txt",
-                                         "c:/d.txt" };
+                                         "c:/d.txt", "data/data/com.example.data/shared_prefs/prefs.xml",
+                                         "data/user/0/com.example.data/databases/app.db", "Android/data/com.example.data/app_webview/Cookies",
+                                         "data/data/com.other/x.txt", "data/data/com.example.data/files/kept.bin",
+                                         "data/data/com.example.data/lib/libgame.so", "data/data/com.example.data/../com.other/y.txt" };
     char *dir = mg_sprintf("%s/datazip", scratch), *storage = mg_sprintf("%s/storage", dir), *zip = mg_sprintf("%s/game.zip", dir), *json, *outside;
     seen_progress p;
     say("an app's data from a ZIP file");
@@ -1390,13 +1736,26 @@ static void test_data_zip(const char *scratch)
     CHECK(data_zip_make(zip, whole, (int)MG_COUNT(whole)));
     json = megler_data_zip_install(zip, storage, "com.example.data", NULL, NULL);
     say("  a ZIP of the storage's own folders: %s", json ? json : "(nothing)");
-    CHECK(json && strstr(json, "\"ok\":true") && strstr(json, "\"files\":6") && strstr(json, "\"obbs\":2"));
+    CHECK(json && strstr(json, "\"ok\":true") && strstr(json, "\"files\":10") && strstr(json, "\"obbs\":2") && strstr(json, "\"private\":4"));
     CHECK(data_zip_has(storage, "Android/obb/com.example.data/patch.3.com.example.data.obb", whole[0]));
     CHECK(data_zip_has(storage, "Android/data/com.example.data/files/save.dat", whole[1]));
     CHECK(data_zip_has(storage, "Android/data/com.example.data/files/x.bin", whole[2]));
     CHECK(data_zip_has(storage, "Android/data/com.example.data/files/y.bin", whole[3]));
     CHECK(data_zip_has(storage, "Android/data/com.example.data/files/loose.txt", whole[4]));
     CHECK(data_zip_has(storage, "Android/obb/com.example.data/main.1.obb", whole[5]));
+    CHECK(data_zip_private_has(storage, "shared_prefs/prefs.xml", whole[10]));
+    CHECK(data_zip_private_has(storage, "databases/app.db", whole[11]));
+    CHECK(data_zip_private_has(storage, "app_webview/Cookies", whole[12]));
+    CHECK(data_zip_private_has(storage, "files/kept.bin", whole[14]));
+    outside = mg_sprintf("%s/put-data/com.example.data/lib", storage);
+    CHECK(!exists(outside));
+    free(outside);
+    outside = mg_sprintf("%s/apps/com.example.data/sdcard/Android/data/com.example.data/shared_prefs/prefs.xml", storage);
+    CHECK(!exists(outside));
+    free(outside);
+    outside = mg_sprintf("%s/put-data/com.other", storage);
+    CHECK(!exists(outside));
+    free(outside);
     outside = mg_sprintf("%s/abs.txt", storage);
     CHECK(!exists(outside));
     free(outside);
@@ -1524,6 +1883,95 @@ static void test_sdcard_zip(const char *scratch)
     free(dir);
 }
 
+/*
+ * Which activity an app starts with, of its base and its splits: the first the launcher shows, wherever it is; then, in Chrome alone, the WebView's developer page, which its base shows to the launcher too
+ * (Chrome 101); then the first that is MAIN and not shown; then one shown to the launcher but disabled. APKs of a binary manifest alone. (The base's own came first before, whatever it was: a base with a MAIN
+ * activity the launcher does not show hid the browser in a split. Pull request 182, by Pedro1234-code.)
+ */
+typedef struct launch_act { const char *name; bool launcher, disabled; } launch_act;
+#define LAUNCH_ACTS 3
+
+static bool launch_apk(const char *path, const char *package, const char *split, const launch_act *acts)
+{
+    enum { ENABLED, PACKAGE, SPLIT, NAME, MANIFEST, APPLICATION, ACTIVITY, FILTER, ACTION, CATEGORY, MAIN, LAUNCHER, THE_PACKAGE, THE_SPLIT, FIRST, STRINGS = FIRST + LAUNCH_ACTS };
+    const char *strings[STRINGS] = { "enabled", "package", "split", "name", "manifest", "application", "activity", "intent-filter", "action", "category", "android.intent.action.MAIN",
+                                     "android.intent.category.LAUNCHER", package, split ? split : "" };
+    static u8 b[8192];
+    u32 n = 0, pool_at, i, off = 0;
+    zip_out z;
+    int ferr = 0;
+    for (i = 0; i < LAUNCH_ACTS; i++) strings[FIRST + i] = acts[i].name ? acts[i].name : "";
+    axml_u16(b, &n, 0x0003), axml_u16(b, &n, 8), axml_u32(b, &n, 0);
+    pool_at = n;
+    axml_u16(b, &n, 0x0001), axml_u16(b, &n, 28), axml_u32(b, &n, 0), axml_u32(b, &n, STRINGS), axml_u32(b, &n, 0), axml_u32(b, &n, 0x100), axml_u32(b, &n, 28 + STRINGS * 4), axml_u32(b, &n, 0);
+    for (i = 0; i < STRINGS; i++) axml_u32(b, &n, off), off += (u32)strlen(strings[i]) + 3;
+    for (i = 0; i < STRINGS; i++) {
+        const u32 len = (u32)strlen(strings[i]);
+        b[n++] = (u8)len, b[n++] = (u8)len;
+        axml_put(b, &n, strings[i], len + 1);
+    }
+    while (n & 3) b[n++] = 0;
+    put32(b + pool_at + 4, n - pool_at);
+    axml_u16(b, &n, 0x0180), axml_u16(b, &n, 8), axml_u32(b, &n, 12), axml_u32(b, &n, 0x0101000e);          /* the first string's attribute: android:enabled */
+    axml_u16(b, &n, 0x0102), axml_u16(b, &n, 16), axml_u32(b, &n, 36 + 20 * (split ? 2 : 1)), axml_u32(b, &n, 1), axml_u32(b, &n, 0xFFFFFFFFu);
+    axml_u32(b, &n, 0xFFFFFFFFu), axml_u32(b, &n, MANIFEST), axml_u16(b, &n, 20), axml_u16(b, &n, 20), axml_u16(b, &n, split ? 2 : 1), axml_u16(b, &n, 0), axml_u16(b, &n, 0), axml_u16(b, &n, 0);
+    for (i = 0; i < (split ? 2u : 1u); i++) axml_u32(b, &n, 0xFFFFFFFFu), axml_u32(b, &n, PACKAGE + i), axml_u32(b, &n, THE_PACKAGE + i), axml_u16(b, &n, 8), b[n++] = 0, b[n++] = 0x03, axml_u32(b, &n, THE_PACKAGE + i);
+    axml_start(b, &n, APPLICATION, 0, 0, 0);
+    for (i = 0; i < LAUNCH_ACTS && acts[i].name; i++) {
+        const u32 attrs = acts[i].disabled ? 2 : 1;
+        axml_u16(b, &n, 0x0102), axml_u16(b, &n, 16), axml_u32(b, &n, 36 + 20 * attrs), axml_u32(b, &n, 1), axml_u32(b, &n, 0xFFFFFFFFu);
+        axml_u32(b, &n, 0xFFFFFFFFu), axml_u32(b, &n, ACTIVITY), axml_u16(b, &n, 20), axml_u16(b, &n, 20), axml_u16(b, &n, attrs), axml_u16(b, &n, 0), axml_u16(b, &n, 0), axml_u16(b, &n, 0);
+        axml_u32(b, &n, 0xFFFFFFFFu), axml_u32(b, &n, NAME), axml_u32(b, &n, FIRST + i), axml_u16(b, &n, 8), b[n++] = 0, b[n++] = 0x03, axml_u32(b, &n, FIRST + i);
+        if (acts[i].disabled) axml_u32(b, &n, 0xFFFFFFFFu), axml_u32(b, &n, ENABLED), axml_u32(b, &n, 0xFFFFFFFFu), axml_u16(b, &n, 8), b[n++] = 0, b[n++] = 0x12, axml_u32(b, &n, 0);
+        axml_start(b, &n, FILTER, 0, 0, 0);
+        axml_start(b, &n, ACTION, 1, NAME, MAIN), axml_end(b, &n, ACTION);
+        if (acts[i].launcher) axml_start(b, &n, CATEGORY, 1, NAME, LAUNCHER), axml_end(b, &n, CATEGORY);
+        axml_end(b, &n, FILTER), axml_end(b, &n, ACTIVITY);
+    }
+    axml_end(b, &n, APPLICATION), axml_end(b, &n, MANIFEST);
+    put32(b + 4, n);
+    memset(&z, 0, sizeof(z));
+    z.f = mg_file_open(path, MG_O_WRITE | MG_O_CREATE | MG_O_TRUNC, &ferr);
+    if (!z.f) return false;
+    zip_add(&z, "AndroidManifest.xml", b, n);
+    zip_end(&z);
+    return true;
+}
+
+static void test_launch_choice(const char *scratch)
+{
+    static const char devtools[] = "org.chromium.android_webview.devui.MainActivity";
+    static const struct { const char *what, *package; launch_act base[LAUNCH_ACTS], split[LAUNCH_ACTS]; const char *starts; } k[] = {
+        { "the first of two the launcher shows", "t.app", { { "t.One", true }, { "t.Two", true } }, { { "t.Split", true } }, "t.One" },
+        { "one it does not show, and one in a split it does", "t.app", { { "t.Hidden", false } }, { { "t.Split", true } }, "t.Split" },
+        { "none in the base", "t.app", { { NULL } }, { { "t.Split", true } }, "t.Split" },
+        { "one not shown in each", "t.app", { { "t.Hidden", false } }, { { "t.Split", false } }, "t.Hidden" },
+        { "one shown after one that is not", "t.app", { { "t.Hidden", false }, { "t.Two", true } }, { { NULL } }, "t.Two" },
+        { "a disabled one, and one in a split", "t.app", { { "t.Off", true, true } }, { { "t.Split", false } }, "t.Split" },
+        { "a disabled one alone", "t.app", { { "t.Off", true, true } }, { { NULL } }, "t.Off" },
+        { "Chrome's WebView page, and the browser in a split", "com.android.chrome", { { devtools, true } }, { { "t.Browser", true } }, "t.Browser" },
+        { "Chrome's WebView page, and one not shown", "com.android.chrome", { { "t.Hidden", false }, { devtools, true } }, { { NULL } }, devtools },
+        { "that page in another app", "t.app", { { devtools, true } }, { { "t.Split", true } }, devtools },
+    };
+    char *base = mg_sprintf("%s/launch-base.apk", scratch), *split = mg_sprintf("%s/launch-split.apk", scratch);
+    const char *splits[1];
+    mg_apk_info *info = (mg_apk_info *)mg_alloc(sizeof(*info));
+    int i;
+    say("the activity an app of several APKs starts with");
+    splits[0] = split;
+    for (i = 0; i < (int)MG_COUNT(k); i++) {
+        CHECK(launch_apk(base, k[i].package, NULL, k[i].base) && launch_apk(split, k[i].package, "part", k[i].split));
+        CHECK(mg_apk_read_app(base, splits, 1, NULL, info));
+        if (strcmp(info->activity, k[i].starts)) say("  %s: %s, not %s", k[i].what, info->activity[0] ? info->activity : "(none)", k[i].starts);
+        CHECK(!strcmp(info->activity, k[i].starts));
+    }
+    mg_path_remove(base, NULL);
+    mg_path_remove(split, NULL);
+    free(info);
+    free(base);
+    free(split);
+}
+
 int mg_bundle_tests_run(const char *java_dir, const char *scratch, const char *real_dir)
 {
     static const char *const bip_kept[] = { "config.armeabi_v7a", "config.xxhdpi", "config.xxxhdpi" };
@@ -1553,6 +2001,7 @@ int mg_bundle_tests_run(const char *java_dir, const char *scratch, const char *r
     test_odd_bundles(java_dir, scratch);
     test_folders(java_dir, scratch);
     test_many_splits(java_dir, scratch);
+    test_launch_choice(scratch);
     {
         static const char *const flutter[] = { "libflutter.so", "libapp.so" }, *const gdx[] = { "libgdx.so", "libgdx-freetype.so", "libdexprotector.so" };
         static const char *const cocos[] = { "libcocos2dcpp.so" }, *const sdl[] = { "libSDL2.so", "libmain.so" };
@@ -1573,12 +2022,10 @@ int mg_bundle_tests_run(const char *java_dir, const char *scratch, const char *r
             static const char *const firebase[] = { "libmain.so", "libunity.so", "libil2cpp.so", "libFirebaseCppApp-9_1_0.so" };
             static const char *const unity[] = { "libmain.so", "libunity.so", "libil2cpp.so" };
             char *flags = mg_sprintf("%s/flags", megler_data_dir()), *flag = mg_sprintf("%s/flags/unity-driver", megler_data_dir());
-            FILE *f;
             test_engine_app_as(java_dir, scratch, "Unity-Firebase", firebase, (int)MG_COUNT(firebase), "java", "A Unity game with Firebase", NULL);
             test_engine_app_as(java_dir, scratch, "Unity", unity, (int)MG_COUNT(unity), "java", "A Unity game with an activity of its own", NULL);
             mg_path_mkdirs(flags);
-            f = fopen(flag, "w");
-            if (f) fclose(f);
+            mg_file_write_all(flag, "", 0);
             test_engine_app_as(java_dir, scratch, "Unity-driver", unity, (int)MG_COUNT(unity), "unity", "The Unity driver", NULL);
             /*
              * A Unity game whose Application makes the rest of its Java -- no DEX file of its names even its launcher activity
@@ -1618,8 +2065,7 @@ int mg_bundle_tests_run(const char *java_dir, const char *scratch, const char *r
             /* The flag java-driver goes first: the Java driver whatever the engine's own (Ark ReCode's, to try). */
             {
                 char *java = mg_sprintf("%s/flags/java-driver", megler_data_dir());
-                f = fopen(java, "w");
-                if (f) fclose(f);
+                mg_file_write_all(java, "", 0);
                 test_engine_app_as(java_dir, scratch, "Unity-java-driver", unity, (int)MG_COUNT(unity), "java", "The flag java-driver is set", NULL);
                 mg_path_remove(java, NULL);
                 free(java);
@@ -1637,6 +2083,7 @@ int mg_bundle_tests_run(const char *java_dir, const char *scratch, const char *r
     test_big_library(java_dir, scratch);
     test_microg_manifest(scratch);
     test_data_zip(scratch);
+    test_apk_signers(scratch);
     test_sdcard_zip(scratch);
     if (real_dir)
         for (i = 0; i < (int)MG_COUNT(real); i++) test_real(real_dir, scratch, &real[i]);
