@@ -1433,6 +1433,10 @@ if [ "$PACK" = 1 ]; then
     done < <(unzip -Z1 "$MEGLER_FROM_RELEASE" | tr -d '\r')
     echo "    $taken files taken"
   fi
+  # Adapt both locally built and release-supplied ANGLE after staging.
+  if [ "$MOBILE_14393" = 1 ]; then
+    python "$(w "$ROOT/tools/angle-14393.py")" "$(w "$STAGE")" "$(w "${MEGLER_LLVM:-/c/Program Files/LLVM/bin}")" || exit 1
+  fi
   echo "=== pack ==="
   rm -f "$PKG"
   "$SDKBIN/makeappx.exe" pack /d "$(w "$STAGE")" /p "$(w "$PKG")" /o /nv > /dev/null
